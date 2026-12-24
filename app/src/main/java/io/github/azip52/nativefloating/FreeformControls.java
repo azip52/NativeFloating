@@ -15,7 +15,6 @@ import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.WindowMetrics;
 import android.widget.LinearLayout;
-import android.widget.Space;
 
 /** A small, non-focusable control window aligned with the owned freeform task. */
 final class FreeformControls {
@@ -25,10 +24,14 @@ final class FreeformControls {
     private final WindowManager windows;
     private final WindowManager.LayoutParams params;
     private final LinearLayout toolbar;
+    private final DragHandle handle;
+    private final DragTouch dragTouch;
     private final Rect lastBounds = new Rect();
+    private final Rect lastSafeBounds = new Rect();
     private boolean attached;
 
-    FreeformControls(Context launcher, Runnable maximize, Runnable minimize, Runnable close) {
+    FreeformControls(Context launcher, Runnable maximize, Runnable minimize, Runnable close,
+            DragTouch.Callbacks move) {
         DisplayManager displays = launcher.getSystemService(DisplayManager.class);
         Display display = displays == null ? null : displays.getDisplay(Display.DEFAULT_DISPLAY);
         if (display == null) {
@@ -51,7 +54,10 @@ final class FreeformControls {
         toolbar.setGravity(Gravity.CENTER_VERTICAL);
         toolbar.addView(button(windowContext, Action.MAXIMIZE, "恢复全屏", maximize), size, size);
         toolbar.addView(button(windowContext, Action.MINIMIZE, "收起浮窗", minimize), size, size);
-        toolbar.addView(new Space(windowContext), new LinearLayout.LayoutParams(0, 1, 1f));
+        handle = new DragHandle(windowContext);
+        dragTouch = new DragTouch(handle, move);
+        handle.setOnTouchListener(dragTouch);
+        toolbar.addView(handle, new LinearLayout.LayoutParams(0, size, 1f));
         toolbar.addView(button(windowContext, Action.CLOSE, "关闭浮窗", close), size, size);
     }
 
@@ -63,20 +69,29 @@ final class FreeformControls {
         return button;
     }
 
-    boolean show(Rect taskBounds) {
-        if (attached && lastBounds.equals(taskBounds)) {
-            return false;
-        }
+    int height() {
+        return params.height;
+    }
+
+    Rect safeBounds() {
         WindowMetrics metrics = windows.getMaximumWindowMetrics();
         Rect safe = new Rect(metrics.getBounds());
         Insets insets = metrics.getWindowInsets().getInsetsIgnoringVisibility(SAFE_INSETS);
         safe.inset(insets.left, insets.top, insets.right, insets.bottom);
+        return safe;
+    }
+
+    boolean show(Rect taskBounds) {
+        Rect safe = safeBounds();
+        if (attached && lastBounds.equals(taskBounds) && lastSafeBounds.equals(safe)) {
+            return false;
+        }
         if (safe.width() < 3 * params.height || safe.height() < params.height) {
             hide();
             return false;
         }
 
-        params.width = Math.min(safe.width(), Math.max(3 * params.height, taskBounds.width()));
+        params.width = Math.min(safe.width(), Math.max(4 * params.height, taskBounds.width()));
         params.x = Math.max(safe.left, Math.min(taskBounds.left, safe.right - params.width));
         params.y = Math.max(safe.top, Math.min(taskBounds.top - params.height, safe.bottom - params.height));
         boolean newlyAttached = !attached;
@@ -87,10 +102,16 @@ final class FreeformControls {
             attached = true;
         }
         lastBounds.set(taskBounds);
+        lastSafeBounds.set(safe);
         return newlyAttached;
     }
 
+    void cancelDrag() {
+        dragTouch.cancel(handle);
+    }
+
     void hide() {
+        cancelDrag();
         if (attached) {
             attached = false;
             lastBounds.setEmpty();
@@ -103,6 +124,29 @@ final class FreeformControls {
     }
 
     private enum Action { MAXIMIZE, MINIMIZE, CLOSE }
+
+    private static final class DragHandle extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        DragHandle(Context context) {
+            super(context);
+            setContentDescription("移动浮窗");
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float halfWidth = Math.min(getHeight() * 0.38f, getWidth() * 0.38f);
+            float x = getWidth() / 2f;
+            float y = getHeight() / 2f;
+            float radius = getHeight() / 12f;
+            paint.setColor(0xff252b38);
+            canvas.drawRoundRect(x - halfWidth - radius, y - 2 * radius,
+                    x + halfWidth + radius, y + 2 * radius, 2 * radius, 2 * radius, paint);
+            paint.setColor(Color.WHITE);
+            canvas.drawRoundRect(x - halfWidth, y - radius / 2,
+                    x + halfWidth, y + radius / 2, radius / 2, radius / 2, paint);
+        }
+    }
 
     private static final class CaptionButton extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);

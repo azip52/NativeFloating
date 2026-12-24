@@ -1,0 +1,41 @@
+package io.github.azip52.nativefloating;
+
+/** Clamp positions while keeping the object's original size. */
+final class DragPlacement {
+    private DragPlacement() {}
+
+    static int clamp(int desired, int minimum, int maximum) {
+        return Math.max(minimum, Math.min(desired, maximum));
+    }
+
+    static int nearestSlot(int desired, int minimum, int maximum, int spacing, int[] occupied) {
+        int preferred = clamp(desired, minimum, maximum);
+        if (available(preferred, spacing, occupied)) {
+            return preferred;
+        }
+        int best = -1;
+        for (int current : occupied) {
+            best = choose(best, current - spacing, preferred, minimum, maximum, spacing, occupied);
+            best = choose(best, current + spacing, preferred, minimum, maximum, spacing, occupied);
+        }
+        return best;
+    }
+
+    private static int choose(int best, int candidate, int preferred, int minimum, int maximum,
+            int spacing, int[] occupied) {
+        if (candidate >= minimum && candidate <= maximum && available(candidate, spacing, occupied)
+                && (best < 0 || Math.abs(candidate - preferred) < Math.abs(best - preferred))) {
+            return candidate;
+        }
+        return best;
+    }
+
+    private static boolean available(int candidate, int spacing, int[] occupied) {
+        for (int current : occupied) {
+            if (Math.abs(candidate - current) < spacing) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
