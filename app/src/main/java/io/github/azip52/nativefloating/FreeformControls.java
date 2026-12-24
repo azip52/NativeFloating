@@ -14,6 +14,8 @@ import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.WindowMetrics;
+import android.widget.LinearLayout;
+import android.widget.Space;
 
 /** A small, non-focusable control window aligned with the owned freeform task. */
 final class FreeformControls {
@@ -22,11 +24,11 @@ final class FreeformControls {
 
     private final WindowManager windows;
     private final WindowManager.LayoutParams params;
-    private final View button;
+    private final LinearLayout toolbar;
     private final Rect lastBounds = new Rect();
     private boolean attached;
 
-    FreeformControls(Context launcher, Runnable maximize) {
+    FreeformControls(Context launcher, Runnable maximize, Runnable minimize, Runnable close) {
         DisplayManager displays = launcher.getSystemService(DisplayManager.class);
         Display display = displays == null ? null : displays.getDisplay(Display.DEFAULT_DISPLAY);
         if (display == null) {
@@ -43,12 +45,22 @@ final class FreeformControls {
                 PixelFormat.TRANSLUCENT);
         params.gravity = Gravity.TOP | Gravity.LEFT;
         params.setFitInsetsTypes(0);
-        params.setTitle("NativeFloating maximize");
+        params.setTitle("NativeFloating controls");
 
-        button = new MaximizeButton(windowContext);
-        button.setContentDescription("恢复全屏");
-        button.setOnClickListener(view -> maximize.run());
+        toolbar = new LinearLayout(windowContext);
+        toolbar.setGravity(Gravity.CENTER_VERTICAL);
+        toolbar.addView(button(windowContext, Action.MAXIMIZE, "恢复全屏", maximize), size, size);
+        toolbar.addView(button(windowContext, Action.MINIMIZE, "收起浮窗", minimize), size, size);
+        toolbar.addView(new Space(windowContext), new LinearLayout.LayoutParams(0, 1, 1f));
+        toolbar.addView(button(windowContext, Action.CLOSE, "关闭浮窗", close), size, size);
+    }
+
+    private static View button(Context context, Action action, String description, Runnable callback) {
+        View button = new CaptionButton(context, action);
+        button.setContentDescription(description);
+        button.setOnClickListener(view -> callback.run());
         button.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        return button;
     }
 
     boolean show(Rect taskBounds) {
@@ -59,18 +71,19 @@ final class FreeformControls {
         Rect safe = new Rect(metrics.getBounds());
         Insets insets = metrics.getWindowInsets().getInsetsIgnoringVisibility(SAFE_INSETS);
         safe.inset(insets.left, insets.top, insets.right, insets.bottom);
-        if (safe.width() < params.width || safe.height() < params.height) {
+        if (safe.width() < 3 * params.height || safe.height() < params.height) {
             hide();
             return false;
         }
 
+        params.width = Math.min(safe.width(), Math.max(3 * params.height, taskBounds.width()));
         params.x = Math.max(safe.left, Math.min(taskBounds.left, safe.right - params.width));
         params.y = Math.max(safe.top, Math.min(taskBounds.top - params.height, safe.bottom - params.height));
         boolean newlyAttached = !attached;
         if (attached) {
-            windows.updateViewLayout(button, params);
+            windows.updateViewLayout(toolbar, params);
         } else {
-            windows.addView(button, params);
+            windows.addView(toolbar, params);
             attached = true;
         }
         lastBounds.set(taskBounds);
@@ -82,18 +95,22 @@ final class FreeformControls {
             attached = false;
             lastBounds.setEmpty();
             try {
-                windows.removeViewImmediate(button);
+                windows.removeViewImmediate(toolbar);
             } catch (IllegalArgumentException alreadyDetached) {
                 // The system may have removed the window during a display change.
             }
         }
     }
 
-    private static final class MaximizeButton extends View {
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private enum Action { MAXIMIZE, MINIMIZE, CLOSE }
 
-        MaximizeButton(Context context) {
+    private static final class CaptionButton extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Action action;
+
+        CaptionButton(Context context, Action action) {
             super(context);
+            this.action = action;
         }
 
         @Override
@@ -107,12 +124,19 @@ final class FreeformControls {
             paint.setColor(Color.WHITE);
             paint.setStrokeWidth(2.1f);
             paint.setStrokeCap(Paint.Cap.ROUND);
-            canvas.drawLines(new float[]{
-                    15, 22, 15, 15, 15, 15, 22, 15,
-                    26, 15, 33, 15, 33, 15, 33, 22,
-                    33, 26, 33, 33, 33, 33, 26, 33,
-                    22, 33, 15, 33, 15, 33, 15, 26
-            }, paint);
+            switch (action) {
+                case MAXIMIZE -> canvas.drawLines(new float[]{
+                        15, 22, 15, 15, 15, 15, 22, 15,
+                        26, 15, 33, 15, 33, 15, 33, 22,
+                        33, 26, 33, 33, 33, 33, 26, 33,
+                        22, 33, 15, 33, 15, 33, 15, 26
+                }, paint);
+                case MINIMIZE -> canvas.drawLine(15, 28, 33, 28, paint);
+                case CLOSE -> {
+                    canvas.drawLine(16, 16, 32, 32, paint);
+                    canvas.drawLine(32, 16, 16, 32, paint);
+                }
+            }
             canvas.restore();
         }
     }

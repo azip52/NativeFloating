@@ -4,7 +4,7 @@ NativeFloating 是一个面向类原生 Android 的浮窗模块。用户从前�
 
 项目处于早期开发。首版以 Pixel 11 Pro XL 上的 Android 17（API 37）、手势导航和 Root + LSPosed 为开发及验收目标。
 
-当前构建 `0.1.0-dev.8` 是原生浮窗原型。合格的长上滑在桌面转场结束后，把同一个前台任务转入 Android freeform 并置顶，按原画面比例请求居中的窗口范围。原型在浮窗左上方提供全屏按钮。其余控制条、侧边图标、手势路由和固定逻辑视口属于产品规格。原型进入 freeform 时，系统可能重新布局应用。
+当前构建 `0.1.0-dev.9` 是原生浮窗原型，提供全屏、最小化和关闭操作。最多管理三个应用，任一时刻只展开一个浮窗。最小化的应用在右侧显示图标，点击后恢复，原浮窗同步收起。原型在切换窗口模式时可能重新布局应用。图标拖动、窗口移动与缩放、导航手势路由和固定逻辑视口仍属于产品规格。
 
 ## 唯一触发入口
 
@@ -65,7 +65,7 @@ NativeFloating 是一个面向类原生 Android 的浮窗模块。用户从前�
 
 每次 GitHub Actions 构建成功后，从对应运行下载 APK，使用 ADB 的常规安装流程部署到 Pixel 11 Pro XL，并核对安装回执。设备拒绝安装时记录原因。安装完成后，由用户手动在 Xposed 中启用模块、重启测试机并测试。本机通过 PowerShell 7 和 ADB 执行这些操作。
 
-包名为 `io.github.azip52.nativefloating`，Xposed 作用域为 Pixel Launcher。启用并重启后，从支持多窗口的普通全屏应用做一次长上滑，再打开另一个普通应用，检查浮窗和全屏按钮是否仍可见。点击全屏按钮后，用 `adb logcat -d -s NativeFloating` 核对 `FREEFORM_ENTERED` 与 `FREEFORM_MAXIMIZED` 的任务 ID。普通回桌面和普通进入最近任务保持系统行为。
+包名为 `io.github.azip52.nativefloating`，Xposed 作用域为 Pixel Launcher。启用并重启后，从支持多窗口的普通全屏应用做一次长上滑，然后依次验证最小化、侧边恢复、点击另一应用图标进行交换，以及关闭后从最近任务返回。可通过 `adb logcat -d -s NativeFloating` 查看 `FREEFORM_ENTERED`、`FREEFORM_MINIMIZED`、`FREEFORM_RESTORED`、`FREEFORM_CLOSED` 和 `FREEFORM_MAXIMIZED` 的任务 ID。普通回桌面和普通进入最近任务保持系统行为。
 
 ## 参考代码
 
