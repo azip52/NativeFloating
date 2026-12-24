@@ -4,7 +4,7 @@ NativeFloating 是一个面向类原生 Android 的浮窗模块。用户从前�
 
 项目处于早期开发。首版以 Pixel 11 Pro XL 上的 Android 17（API 37）、手势导航和 Root + LSPosed 为开发及验收目标。
 
-当前构建 `0.1.0-dev.1` 用于确认 Pixel Launcher 的连续上滑回调。它记录手势判定，实际浮窗功能仍待接入。
+当前构建 `0.1.0-dev.2` 用于确认 Pixel Launcher 的连续上滑回调。它记录手势判定，实际浮窗功能仍待接入。
 
 ## 唯一触发入口
 
@@ -64,7 +64,7 @@ NativeFloating 是一个面向类原生 Android 的浮窗模块。用户从前�
 
 每次 GitHub Actions 构建成功后，从对应运行下载 APK，使用 ADB 的常规安装流程部署到 Pixel 11 Pro XL，并核对安装回执。设备拒绝安装时记录原因。安装完成后，由用户手动在 Xposed 中启用模块、重启测试机并测试。本机通过 PowerShell 7 和 ADB 执行这些操作。
 
-诊断构建的包名为 `io.github.azip52.nativefloating`，Xposed 作用域为 Pixel Launcher。启用并重启后，分别试一次直接回桌面、普通进入最近任务，以及进入概览后继续上滑再松手。同一次测试可重复，以核对日志中的 `QUICKSTEP_READY`、`QUICKSTEP_RELEASE` 和 `QUICKSTEP_CANDIDATE`。这个阶段三个动作仍按 Pixel Launcher 的原生行为结束。
+诊断构建的包名为 `io.github.azip52.nativefloating`，Xposed 作用域为 Pixel Launcher。启用并重启后，分别试一次直接回桌面、普通进入最近任务，以及进入概览后继续上滑再松手。可通过 `adb logcat -d -s NativeFloating` 核对 `MODULE_LOADED`、`PACKAGE_READY`、`QUICKSTEP_READY` 和手势判定。这个阶段三个动作仍按 Pixel Launcher 的原生行为结束。
 
 ## 参考代码
 
