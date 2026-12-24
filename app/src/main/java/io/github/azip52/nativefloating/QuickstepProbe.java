@@ -2,9 +2,12 @@ package io.github.azip52.nativefloating;
 
 import android.content.Context;
 import android.hardware.display.DisplayManager;
+import android.os.VibrationAttributes;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.os.VibratorManager;
+import android.provider.Settings;
 import android.view.Display;
-import android.view.HapticFeedbackConstants;
-import android.view.View;
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
 import io.github.libxposed.api.error.HookFailedError;
@@ -20,6 +23,11 @@ import java.util.function.Consumer;
 
 /** Samples native Quickstep gestures while leaving their transitions under Launcher control. */
 final class QuickstepProbe {
+    private static final VibrationEffect THRESHOLD_PULSE =
+            VibrationEffect.createOneShot(30, VibrationEffect.DEFAULT_AMPLITUDE);
+    private static final VibrationAttributes TOUCH_FEEDBACK =
+            VibrationAttributes.createForUsage(VibrationAttributes.USAGE_TOUCH);
+
     private final Targets targets;
     private final Consumer<String> log;
     private final WeakHashMap<Object, OverviewSwipe> gestures = new WeakHashMap<>();
@@ -82,8 +90,9 @@ final class QuickstepProbe {
                 gesture.observe(-displacement, axis);
                 if (gesture.needsThresholdFeedback() && hasSingleRunningTask(handler)) {
                     gesture.requestThresholdFeedback();
-                    boolean haptic = acknowledgeThreshold(handler);
-                    log.accept("QUICKSTEP_THRESHOLD" + gesture.diagnosticProgress() + " haptic=" + haptic);
+                    boolean hapticRequested = acknowledgeThreshold(handler);
+                    log.accept("QUICKSTEP_THRESHOLD" + gesture.diagnosticProgress()
+                            + " hapticRequested=" + hapticRequested);
                 }
             } else {
                 gestures.remove(handler);
@@ -127,13 +136,19 @@ final class QuickstepProbe {
     }
 
     private boolean acknowledgeThreshold(Object handler) {
-        if (targets.recentsView == null) {
-            return false;
-        }
         try {
-            Object view = targets.recentsView.get(handler);
-            return view instanceof View recents
-                    && recents.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+            Context launcher = (Context) targets.context.get(handler);
+            if (launcher == null || Settings.System.getInt(launcher.getContentResolver(),
+                    Settings.System.HAPTIC_FEEDBACK_ENABLED, 1) == 0) {
+                return false;
+            }
+            VibratorManager manager = launcher.getSystemService(VibratorManager.class);
+            Vibrator vibrator = manager == null ? null : manager.getDefaultVibrator();
+            if (vibrator == null || !vibrator.hasVibrator()) {
+                return false;
+            }
+            vibrator.vibrate(THRESHOLD_PULSE, TOUCH_FEEDBACK);
+            return true;
         } catch (IllegalAccessException | RuntimeException failure) {
             log.accept("QUICKSTEP_HAPTIC_UNAVAILABLE " + reason(failure));
             return false;
@@ -149,7 +164,7 @@ final class QuickstepProbe {
     }
 
     private record Targets(Class<?> handler, Method displacement, Method endTarget, Method cancel,
-            Method invalidate, Field context, Field recentsView, Field gestureState,
+            Method invalidate, Field context, Field gestureState,
             Method runningTasks, Field deviceState, Method navBarPosition, Method leftEdge,
             Method rightEdge, Constructor<?> displayInfo, Method readDisplayInfo, Field logicalWidth,
             Field logicalHeight) {
@@ -172,26 +187,12 @@ final class QuickstepProbe {
             return new Targets(handler, method(logic, "updateDisplacement", void.class, float.class),
                     endTarget, method(handler, "onGestureCancelled", void.class),
                     method(handler, "invalidateHandler", void.class), field(logic, "mContext", Context.class),
-                    recentsView(handler),
                     field(logic, "mGestureState", gesture),
                     method(gesture, "getRunningTaskIds", int[].class, boolean.class),
                     field(handler, "mDeviceState", device), method(device, "getNavBarPosition", bar),
                     method(bar, "isLeftEdge", boolean.class), method(bar, "isRightEdge", boolean.class),
                     infoConstructor, method(Display.class, "getDisplayInfo", boolean.class, info),
                     field(info, "logicalWidth", int.class), field(info, "logicalHeight", int.class));
-        }
-
-        private static Field recentsView(Class<?> handler) {
-            try {
-                Field field = handler.getDeclaredField("mRecentsView");
-                if (Modifier.isStatic(field.getModifiers()) || !View.class.isAssignableFrom(field.getType())) {
-                    return null;
-                }
-                field.setAccessible(true);
-                return field;
-            } catch (NoSuchFieldException | RuntimeException unavailable) {
-                return null;
-            }
         }
 
         int navigationAxis(Object target) throws ReflectiveOperationException {
