@@ -14,6 +14,7 @@ final class OverviewSwipe {
 
     private float progress;
     private float overviewProgress = Float.NaN;
+    private boolean thresholdFeedbackRequested;
 
     void observe(float upwardDisplacement, int axisLength, boolean overviewReached) {
         if (!Float.isFinite(upwardDisplacement) || axisLength <= 0) {
@@ -30,6 +31,18 @@ final class OverviewSwipe {
         if (!"HOME".equals(nativeEndTarget) && !"RECENTS".equals(nativeEndTarget)) {
             return Result.NATIVE_TARGET;
         }
+        return distanceResult();
+    }
+
+    boolean needsThresholdFeedback() {
+        return !thresholdFeedbackRequested && distanceResult() == Result.CANDIDATE;
+    }
+
+    void requestThresholdFeedback() {
+        thresholdFeedbackRequested = true;
+    }
+
+    private Result distanceResult() {
         if (Float.isNaN(overviewProgress)) {
             return Result.NO_OVERVIEW;
         }

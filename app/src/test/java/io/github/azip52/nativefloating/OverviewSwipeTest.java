@@ -3,6 +3,8 @@ package io.github.azip52.nativefloating;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 public final class OverviewSwipeTest {
     private static final int AXIS_LENGTH = 2400;
@@ -58,5 +60,22 @@ public final class OverviewSwipeTest {
         assertEquals(OverviewSwipe.Result.NATIVE_TARGET, swipe.classify("NEW_TASK"));
         swipe.observe(Float.NaN, AXIS_LENGTH, true);
         assertEquals(OverviewSwipe.Result.BELOW_THRESHOLD, swipe.classify("RECENTS"));
+    }
+
+    @Test
+    public void thresholdRequestsFeedbackDuringTheSwipeOnlyOnce() {
+        var swipe = new OverviewSwipe();
+        swipe.observe(430, AXIS_LENGTH, true);
+        assertFalse(swipe.needsThresholdFeedback());
+        swipe.observe(660, AXIS_LENGTH, true);
+        assertTrue(swipe.needsThresholdFeedback());
+        swipe.requestThresholdFeedback();
+
+        swipe.observe(560, AXIS_LENGTH, true);
+        assertEquals(OverviewSwipe.Result.BELOW_THRESHOLD, swipe.classify("RECENTS"));
+        assertFalse(swipe.needsThresholdFeedback());
+        swipe.observe(680, AXIS_LENGTH, true);
+        assertFalse(swipe.needsThresholdFeedback());
+        assertEquals(OverviewSwipe.Result.CANDIDATE, swipe.classify("RECENTS"));
     }
 }

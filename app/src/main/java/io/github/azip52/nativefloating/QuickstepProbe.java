@@ -79,8 +79,13 @@ final class QuickstepProbe {
             int axis = targets.navigationAxis(handler);
             if (axis > 0) {
                 boolean overview = targets.motionPaused.getBoolean(handler);
-                gestures.computeIfAbsent(handler, ignored -> new OverviewSwipe())
-                        .observe(-displacement, axis, overview);
+                OverviewSwipe gesture = gestures.computeIfAbsent(handler, ignored -> new OverviewSwipe());
+                gesture.observe(-displacement, axis, overview);
+                if (gesture.needsThresholdFeedback() && hasSingleRunningTask(handler)) {
+                    gesture.requestThresholdFeedback();
+                    boolean haptic = acknowledgeThreshold(handler);
+                    log.accept("QUICKSTEP_THRESHOLD" + gesture.diagnosticProgress() + " haptic=" + haptic);
+                }
             } else {
                 gestures.remove(handler);
             }
@@ -103,12 +108,8 @@ final class QuickstepProbe {
             return;
         }
         try {
-            Object gestureState = targets.gestureState.get(handler);
-            int[] tasks = (int[]) targets.runningTasks.invoke(gestureState, false);
-            if (tasks != null && tasks.length == 1 && tasks[0] > 0) {
-                boolean haptic = acknowledgeTrigger(handler);
-                log.accept("QUICKSTEP_CANDIDATE target=" + endTarget.name()
-                        + gesture.diagnosticProgress() + " haptic=" + haptic);
+            if (hasSingleRunningTask(handler)) {
+                log.accept("QUICKSTEP_CANDIDATE target=" + endTarget.name() + gesture.diagnosticProgress());
             } else {
                 log.accept("QUICKSTEP_RELEASE result=TASK_COUNT");
             }
@@ -117,14 +118,23 @@ final class QuickstepProbe {
         }
     }
 
-    private boolean acknowledgeTrigger(Object handler) {
+    private boolean hasSingleRunningTask(Object handler) throws ReflectiveOperationException {
+        Object gestureState = targets.gestureState.get(handler);
+        if (gestureState == null) {
+            return false;
+        }
+        int[] tasks = (int[]) targets.runningTasks.invoke(gestureState, false);
+        return tasks != null && tasks.length == 1 && tasks[0] > 0;
+    }
+
+    private boolean acknowledgeThreshold(Object handler) {
         if (targets.recentsView == null) {
             return false;
         }
         try {
             Object view = targets.recentsView.get(handler);
             return view instanceof View recents
-                    && recents.performHapticFeedback(HapticFeedbackConstants.SEGMENT_FREQUENT_TICK);
+                    && recents.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
         } catch (IllegalAccessException | RuntimeException failure) {
             log.accept("QUICKSTEP_HAPTIC_UNAVAILABLE " + reason(failure));
             return false;
