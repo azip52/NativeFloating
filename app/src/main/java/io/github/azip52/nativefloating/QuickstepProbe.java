@@ -147,7 +147,7 @@ final class QuickstepProbe {
                     field(handler, "mHasMotionEverBeenPaused", boolean.class),
                     field(logic, "mGestureState", gesture),
                     method(gesture, "getRunningTaskIds", int[].class, boolean.class),
-                    field(logic, "mDeviceState", device), method(device, "getNavBarPosition", bar),
+                    field(handler, "mDeviceState", device), method(device, "getNavBarPosition", bar),
                     method(bar, "isLeftEdge", boolean.class), method(bar, "isRightEdge", boolean.class),
                     infoConstructor, method(Display.class, "getDisplayInfo", boolean.class, info),
                     field(info, "logicalWidth", int.class), field(info, "logicalHeight", int.class));
