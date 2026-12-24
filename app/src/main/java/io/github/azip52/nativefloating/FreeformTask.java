@@ -82,8 +82,10 @@ final class FreeformTask {
         final Rect origin;
         final Rect safe;
         final int minimumTop;
-        final Rect applied;
         final Rect pending;
+        final Rect submitted = new Rect();
+        long expiresAt;
+        boolean released;
 
         WindowDrag(Request request, Rect origin, Rect safe, int captionHeight) {
             this.request = request;
@@ -91,7 +93,6 @@ final class FreeformTask {
             this.safe = safe;
             this.minimumTop = safe.top + (origin.height() + captionHeight <= safe.height()
                     ? captionHeight : 0);
-            applied = new Rect(origin);
             pending = new Rect(origin);
         }
 
@@ -230,9 +231,7 @@ final class FreeformTask {
                         public void move(int dx, int dy) {
                             if (windowDrag != null && windowDrag.request == request) {
                                 windowDrag.move(dx, dy);
-                                if (!main.hasCallbacks(applyMove)) {
-                                    main.postDelayed(applyMove, MOVE_INTERVAL_MS);
-                                }
+                                scheduleMove();
                             }
                         }
 
@@ -274,7 +273,7 @@ final class FreeformTask {
 
     private void applyMove() {
         WindowDrag drag = windowDrag;
-        if (drag == null || drag.pending.equals(drag.applied)) {
+        if (drag == null) {
             return;
         }
         if (managed == null || managed.request != drag.request || change != null) {
@@ -287,23 +286,49 @@ final class FreeformTask {
             if (!sameTask(task, drag.request) || platform.mode(task) != FREEFORM
                     || !platform.isVisible.getBoolean(task) || !controlsAllowed(drag.request, tasks)
                     || !managed.controls.safeBounds().equals(drag.safe)) {
-                clearMove();
-                managed.controls.cancelDrag();
+                cancelMove();
                 return;
             }
             Rect current = platform.bounds(task);
             if (current.width() != drag.origin.width() || current.height() != drag.origin.height()) {
-                clearMove();
-                managed.controls.cancelDrag();
+                cancelMove();
                 return;
             }
-            Object transaction = platform.newTransaction.newInstance();
-            platform.setBounds.invoke(transaction, platform.token.get(task), drag.pending);
-            platform.applyTransaction.invoke(platform.newOrganizer.newInstance(), transaction);
-            drag.applied.set(drag.pending);
-            managed.controls.show(drag.applied);
+            if (!drag.submitted.isEmpty()) {
+                if (!current.equals(drag.submitted)) {
+                    if (SystemClock.uptimeMillis() < drag.expiresAt) {
+                        scheduleMove();
+                    } else {
+                        log.accept("FREEFORM_MOVE_NOT_CONFIRMED task=" + drag.request.taskId
+                                + " requested=" + drag.submitted.toShortString()
+                                + " actual=" + current.toShortString());
+                        cancelMove();
+                    }
+                    return;
+                }
+                drag.submitted.setEmpty();
+                managed.controls.show(current);
+                if (windowDrag != drag) {
+                    return;
+                }
+            }
+            if (!current.equals(drag.pending)) {
+                Object transaction = platform.newTransaction.newInstance();
+                platform.setBounds.invoke(transaction, platform.token.get(task), drag.pending);
+                // Shell owns organized task surfaces and positions them through the transition.
+                submit(transaction);
+                drag.submitted.set(drag.pending);
+                drag.expiresAt = SystemClock.uptimeMillis() + CHANGE_TIMEOUT_MS;
+                scheduleMove();
+            } else if (drag.released) {
+                if (!current.equals(drag.origin)) {
+                    log.accept("FREEFORM_MOVED task=" + drag.request.taskId
+                            + " from=" + drag.origin.toShortString() + " to=" + current.toShortString());
+                }
+                clearMove();
+            }
         } catch (ReflectiveOperationException | RuntimeException failure) {
-            clearMove();
+            cancelMove();
             log.accept("FREEFORM_MOVE_FAILED task=" + drag.request.taskId + " " + describe(failure));
         }
     }
@@ -313,15 +338,26 @@ final class FreeformTask {
         if (drag == null || drag.request != request) {
             return;
         }
-        if (!cancelled) {
+        if (cancelled) {
+            clearMove();
+        } else {
             drag.move(dx, dy);
-            applyMove();
-            if (windowDrag == drag && !drag.applied.equals(drag.origin)) {
-                log.accept("FREEFORM_MOVED task=" + request.taskId
-                        + " from=" + drag.origin.toShortString() + " to=" + drag.applied.toShortString());
-            }
+            drag.released = true;
+            scheduleMove();
         }
+    }
+
+    private void scheduleMove() {
+        if (!main.hasCallbacks(applyMove)) {
+            main.postDelayed(applyMove, MOVE_INTERVAL_MS);
+        }
+    }
+
+    private void cancelMove() {
         clearMove();
+        if (managed != null) {
+            managed.controls.cancelDrag();
+        }
     }
 
     private void clearMove() {
@@ -348,6 +384,7 @@ final class FreeformTask {
             refreshExpanded(tasks);
             refreshDock(tasks);
         } catch (ReflectiveOperationException | RuntimeException failure) {
+            clearMove();
             if (managed != null) {
                 managed.controls.hide();
             }
@@ -375,6 +412,7 @@ final class FreeformTask {
             return;
         }
         if (!platform.isVisible.getBoolean(task) || !controlsAllowed(request, tasks)) {
+            clearMove();
             managed.controls.hide();
             return;
         }
@@ -519,9 +557,7 @@ final class FreeformTask {
     private void startChange(Action action, Docked source, Docked target, Object transaction)
             throws ReflectiveOperationException {
         submit(transaction);
-        if (managed != null) {
-            managed.controls.cancelDrag();
-        }
+        cancelMove();
         change = new Change(action, source, target, SystemClock.uptimeMillis() + CHANGE_TIMEOUT_MS);
         int taskId = target == null ? source.request.taskId : target.request.taskId;
         log.accept("FREEFORM_" + action + "_REQUEST task=" + taskId);
