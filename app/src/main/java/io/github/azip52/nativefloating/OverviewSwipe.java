@@ -1,14 +1,16 @@
 package io.github.azip52.nativefloating;
 
+import java.util.Locale;
+
 /** Classifies one continuous native gesture from its normalized navigation-axis samples. */
 final class OverviewSwipe {
     enum Result {
         NATIVE_TARGET, NO_OVERVIEW, BELOW_THRESHOLD, NOT_CONTINUED, CANDIDATE
     }
 
-    private static final float THRESHOLD = 1f / 3f;
+    private static final float THRESHOLD = 0.25f;
     // Ensures a pause and release at the same location cannot count as a continued swipe.
-    private static final float CONTINUATION = 0.01f;
+    private static final float CONTINUATION = 0.005f;
 
     private float progress;
     private float overviewProgress = Float.NaN;
@@ -38,5 +40,9 @@ final class OverviewSwipe {
             return Result.NOT_CONTINUED;
         }
         return Result.CANDIDATE;
+    }
+
+    String diagnosticProgress() {
+        return String.format(Locale.ROOT, " up=%.3f afterOverview=%.3f", progress, progress - overviewProgress);
     }
 }

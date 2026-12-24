@@ -23,10 +23,10 @@ public final class OverviewSwipeTest {
     }
 
     @Test
-    public void continuingPastOneThirdQualifiesForHomeOrRecents() {
+    public void continuingPastOneQuarterQualifiesForHomeOrRecents() {
         var swipe = new OverviewSwipe();
         swipe.observe(450, AXIS_LENGTH, true);
-        swipe.observe(940, AXIS_LENGTH, false);
+        swipe.observe(660, AXIS_LENGTH, false);
         assertEquals(OverviewSwipe.Result.CANDIDATE, swipe.classify("RECENTS"));
         assertEquals(OverviewSwipe.Result.CANDIDATE, swipe.classify("HOME"));
     }
@@ -36,8 +36,18 @@ public final class OverviewSwipeTest {
         var swipe = new OverviewSwipe();
         swipe.observe(420, AXIS_LENGTH, true);
         swipe.observe(940, AXIS_LENGTH, false);
-        swipe.observe(800, AXIS_LENGTH, false);
+        swipe.observe(600, AXIS_LENGTH, false);
         assertEquals(OverviewSwipe.Result.BELOW_THRESHOLD, swipe.classify("RECENTS"));
+    }
+
+    @Test
+    public void aShortButDeliberateMoveAfterOverviewQualifies() {
+        var swipe = new OverviewSwipe();
+        swipe.observe(700, AXIS_LENGTH, true);
+        swipe.observe(710, AXIS_LENGTH, true);
+        assertEquals(OverviewSwipe.Result.NOT_CONTINUED, swipe.classify("RECENTS"));
+        swipe.observe(715, AXIS_LENGTH, true);
+        assertEquals(OverviewSwipe.Result.CANDIDATE, swipe.classify("RECENTS"));
     }
 
     @Test

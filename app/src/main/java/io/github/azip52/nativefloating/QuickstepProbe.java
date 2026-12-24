@@ -3,6 +3,8 @@ package io.github.azip52.nativefloating;
 import android.content.Context;
 import android.hardware.display.DisplayManager;
 import android.view.Display;
+import android.view.HapticFeedbackConstants;
+import android.view.View;
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
 import io.github.libxposed.api.error.HookFailedError;
@@ -96,19 +98,36 @@ final class QuickstepProbe {
         }
         OverviewSwipe.Result selection = gesture.classify(endTarget.name());
         if (selection != OverviewSwipe.Result.CANDIDATE) {
-            log.accept("QUICKSTEP_RELEASE target=" + endTarget.name() + " result=" + selection);
+            log.accept("QUICKSTEP_RELEASE target=" + endTarget.name() + " result=" + selection
+                    + gesture.diagnosticProgress());
             return;
         }
         try {
             Object gestureState = targets.gestureState.get(handler);
             int[] tasks = (int[]) targets.runningTasks.invoke(gestureState, false);
             if (tasks != null && tasks.length == 1 && tasks[0] > 0) {
-                log.accept("QUICKSTEP_CANDIDATE target=" + endTarget.name());
+                boolean haptic = acknowledgeTrigger(handler);
+                log.accept("QUICKSTEP_CANDIDATE target=" + endTarget.name()
+                        + gesture.diagnosticProgress() + " haptic=" + haptic);
             } else {
                 log.accept("QUICKSTEP_RELEASE result=TASK_COUNT");
             }
         } catch (ReflectiveOperationException | RuntimeException failure) {
             log.accept("QUICKSTEP_RELEASE_UNAVAILABLE " + reason(failure));
+        }
+    }
+
+    private boolean acknowledgeTrigger(Object handler) {
+        if (targets.recentsView == null) {
+            return false;
+        }
+        try {
+            Object view = targets.recentsView.get(handler);
+            return view instanceof View recents
+                    && recents.performHapticFeedback(HapticFeedbackConstants.SEGMENT_FREQUENT_TICK);
+        } catch (IllegalAccessException | RuntimeException failure) {
+            log.accept("QUICKSTEP_HAPTIC_UNAVAILABLE " + reason(failure));
+            return false;
         }
     }
 
@@ -121,7 +140,7 @@ final class QuickstepProbe {
     }
 
     private record Targets(Class<?> handler, Method displacement, Method endTarget, Method cancel,
-            Method invalidate, Field context, Field motionPaused, Field gestureState,
+            Method invalidate, Field context, Field motionPaused, Field recentsView, Field gestureState,
             Method runningTasks, Field deviceState, Method navBarPosition, Method leftEdge,
             Method rightEdge, Constructor<?> displayInfo, Method readDisplayInfo, Field logicalWidth,
             Field logicalHeight) {
@@ -144,13 +163,26 @@ final class QuickstepProbe {
             return new Targets(handler, method(logic, "updateDisplacement", void.class, float.class),
                     endTarget, method(handler, "onGestureCancelled", void.class),
                     method(handler, "invalidateHandler", void.class), field(logic, "mContext", Context.class),
-                    field(handler, "mHasMotionEverBeenPaused", boolean.class),
+                    field(handler, "mHasMotionEverBeenPaused", boolean.class), recentsView(handler),
                     field(logic, "mGestureState", gesture),
                     method(gesture, "getRunningTaskIds", int[].class, boolean.class),
                     field(handler, "mDeviceState", device), method(device, "getNavBarPosition", bar),
                     method(bar, "isLeftEdge", boolean.class), method(bar, "isRightEdge", boolean.class),
                     infoConstructor, method(Display.class, "getDisplayInfo", boolean.class, info),
                     field(info, "logicalWidth", int.class), field(info, "logicalHeight", int.class));
+        }
+
+        private static Field recentsView(Class<?> handler) {
+            try {
+                Field field = handler.getDeclaredField("mRecentsView");
+                if (Modifier.isStatic(field.getModifiers()) || !View.class.isAssignableFrom(field.getType())) {
+                    return null;
+                }
+                field.setAccessible(true);
+                return field;
+            } catch (NoSuchFieldException | RuntimeException unavailable) {
+                return null;
+            }
         }
 
         int navigationAxis(Object target) throws ReflectiveOperationException {
