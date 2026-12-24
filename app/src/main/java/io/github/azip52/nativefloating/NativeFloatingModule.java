@@ -6,7 +6,7 @@ import android.os.Build;
 import android.util.Log;
 import io.github.libxposed.api.XposedModule;
 
-/** Entry point for the Pixel Launcher gesture compatibility build. */
+/** Entry point for NativeFloating in the verified Pixel Launcher process. */
 public final class NativeFloatingModule extends XposedModule {
     private static final String PIXEL_LAUNCHER = "com.google.android.apps.nexuslauncher";
     private static final String TAG = "NativeFloating";

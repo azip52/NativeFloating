@@ -21,7 +21,7 @@ import java.util.List;
 import java.util.WeakHashMap;
 import java.util.function.Consumer;
 
-/** Samples native Quickstep gestures while leaving their transitions under Launcher control. */
+/** Routes a qualifying Quickstep gesture into native freeform after the Home animation. */
 final class QuickstepProbe {
     private static final VibrationEffect THRESHOLD_PULSE =
             VibrationEffect.createOneShot(30, VibrationEffect.DEFAULT_AMPLITUDE);
@@ -30,10 +30,13 @@ final class QuickstepProbe {
 
     private final Targets targets;
     private final Consumer<String> log;
+    private final FreeformTask freeform;
     private final WeakHashMap<Object, OverviewSwipe> gestures = new WeakHashMap<>();
+    private final WeakHashMap<Object, FreeformTask.Request> handoffs = new WeakHashMap<>();
 
-    private QuickstepProbe(Targets targets, Consumer<String> log) {
+    private QuickstepProbe(Targets targets, FreeformTask freeform, Consumer<String> log) {
         this.targets = targets;
+        this.freeform = freeform;
         this.log = log;
     }
 
@@ -41,7 +44,15 @@ final class QuickstepProbe {
         var hooks = new ArrayList<XposedInterface.HookHandle>();
         try {
             Targets targets = Targets.resolve(loader);
-            var probe = new QuickstepProbe(targets, log);
+            FreeformTask freeform = null;
+            if (targets.finishHome != null) {
+                try {
+                    freeform = new FreeformTask(loader, log);
+                } catch (ReflectiveOperationException | RuntimeException | LinkageError failure) {
+                    log.accept("FREEFORM_UNAVAILABLE " + reason(failure));
+                }
+            }
+            var probe = new QuickstepProbe(targets, freeform, log);
             hooks.add(protect(module, targets.displacement, chain -> {
                 Object result = chain.proceed();
                 Object handler = chain.getThisObject();
@@ -52,8 +63,7 @@ final class QuickstepProbe {
             }));
             hooks.add(protect(module, targets.endTarget, chain -> {
                 Object result = chain.proceed();
-                probe.finish(chain.getThisObject(), result);
-                return result;
+                return probe.finish(chain.getThisObject(), result);
             }));
             hooks.add(protect(module, targets.cancel, chain -> {
                 probe.clear(chain.getThisObject());
@@ -63,7 +73,22 @@ final class QuickstepProbe {
                 probe.clear(chain.getThisObject());
                 return chain.proceed();
             }));
-            log.accept("QUICKSTEP_READY hooks=" + hooks.size());
+            if (freeform != null) {
+                hooks.add(protect(module, targets.finishHome, chain -> {
+                    FreeformTask.Request request = probe.takeHandoff(chain.getThisObject());
+                    if (request == null) {
+                        return chain.proceed();
+                    }
+                    Runnable afterHome = (Runnable) chain.getArg(0);
+                    return chain.proceed(new Object[]{(Runnable) () -> {
+                        if (afterHome != null) {
+                            afterHome.run();
+                        }
+                        probe.freeform.launchAfterHome(request);
+                    }});
+                }));
+            }
+            log.accept("QUICKSTEP_READY hooks=" + hooks.size() + " freeform=" + (freeform != null));
         } catch (ReflectiveOperationException | RuntimeException | LinkageError | HookFailedError failure) {
             for (var hook : hooks) {
                 try {
@@ -88,7 +113,7 @@ final class QuickstepProbe {
             if (axis > 0) {
                 OverviewSwipe gesture = gestures.computeIfAbsent(handler, ignored -> new OverviewSwipe());
                 gesture.observe(-displacement, axis);
-                if (gesture.needsThresholdFeedback() && hasSingleRunningTask(handler)) {
+                if (gesture.needsThresholdFeedback() && singleRunningTaskId(handler) > 0) {
                     gesture.requestThresholdFeedback();
                     boolean hapticRequested = acknowledgeThreshold(handler);
                     log.accept("QUICKSTEP_THRESHOLD" + gesture.diagnosticProgress()
@@ -104,35 +129,47 @@ final class QuickstepProbe {
         }
     }
 
-    private synchronized void finish(Object handler, Object result) {
+    private synchronized Object finish(Object handler, Object result) {
         OverviewSwipe gesture = gestures.remove(handler);
         if (gesture == null || !(result instanceof Enum<?> endTarget)) {
-            return;
+            return result;
         }
         OverviewSwipe.Result selection = gesture.classify(endTarget.name());
         if (selection != OverviewSwipe.Result.CANDIDATE) {
             log.accept("QUICKSTEP_RELEASE target=" + endTarget.name() + " result=" + selection
                     + gesture.diagnosticProgress());
-            return;
+            return result;
         }
         try {
-            if (hasSingleRunningTask(handler)) {
-                log.accept("QUICKSTEP_CANDIDATE target=" + endTarget.name() + gesture.diagnosticProgress());
-            } else {
+            int taskId = singleRunningTaskId(handler);
+            if (taskId <= 0) {
                 log.accept("QUICKSTEP_RELEASE result=TASK_COUNT");
+                return result;
+            }
+            log.accept("QUICKSTEP_CANDIDATE target=" + endTarget.name() + " task=" + taskId
+                    + gesture.diagnosticProgress());
+            if (freeform != null && targets.finishHome.getDeclaringClass().isInstance(handler)) {
+                FreeformTask.Request request = freeform.prepare((Context) targets.context.get(handler), taskId);
+                if (request != null) {
+                    handoffs.put(handler, request);
+                    log.accept("FREEFORM_HANDOFF task=" + taskId);
+                    return targets.homeTarget;
+                }
+                log.accept("FREEFORM_NOT_ADMITTED task=" + taskId);
             }
         } catch (ReflectiveOperationException | RuntimeException failure) {
             log.accept("QUICKSTEP_RELEASE_UNAVAILABLE " + reason(failure));
         }
+        return result;
     }
 
-    private boolean hasSingleRunningTask(Object handler) throws ReflectiveOperationException {
+    private int singleRunningTaskId(Object handler) throws ReflectiveOperationException {
         Object gestureState = targets.gestureState.get(handler);
         if (gestureState == null) {
-            return false;
+            return -1;
         }
         int[] tasks = (int[]) targets.runningTasks.invoke(gestureState, false);
-        return tasks != null && tasks.length == 1 && tasks[0] > 0;
+        return tasks != null && tasks.length == 1 ? tasks[0] : -1;
     }
 
     private boolean acknowledgeThreshold(Object handler) {
@@ -157,13 +194,22 @@ final class QuickstepProbe {
 
     private synchronized void clear(Object handler) {
         gestures.remove(handler);
+        FreeformTask.Request request = handoffs.remove(handler);
+        if (request != null) {
+            freeform.abandon(request);
+        }
+    }
+
+    private synchronized FreeformTask.Request takeHandoff(Object handler) {
+        return handoffs.remove(handler);
     }
 
     private static String reason(Throwable failure) {
         return failure.getClass().getSimpleName() + ": " + failure.getMessage();
     }
 
-    private record Targets(Class<?> handler, Method displacement, Method endTarget, Method cancel,
+    private record Targets(Class<?> handler, Method displacement, Method endTarget, Object homeTarget,
+            Method finishHome, Method cancel,
             Method invalidate, Field context, Field gestureState,
             Method runningTasks, Field deviceState, Method navBarPosition, Method leftEdge,
             Method rightEdge, Constructor<?> displayInfo, Method readDisplayInfo, Field logicalWidth,
@@ -182,10 +228,18 @@ final class QuickstepProbe {
             }
 
             Method endTarget = findEndTarget(handler, gestureEndTarget);
+            Object homeTarget = null;
+            for (Object target : gestureEndTarget.getEnumConstants()) {
+                if (((Enum<?>) target).name().equals("HOME")) {
+                    homeTarget = target;
+                    break;
+                }
+            }
+            Method finishHome = homeTarget == null ? null : findHomeFinish(loader, handler);
             Constructor<?> infoConstructor = info.getDeclaredConstructor();
             infoConstructor.setAccessible(true);
             return new Targets(handler, method(logic, "updateDisplacement", void.class, float.class),
-                    endTarget, method(handler, "onGestureCancelled", void.class),
+                    endTarget, homeTarget, finishHome, method(handler, "onGestureCancelled", void.class),
                     method(handler, "invalidateHandler", void.class), field(logic, "mContext", Context.class),
                     field(logic, "mGestureState", gesture),
                     method(gesture, "getRunningTaskIds", int[].class, boolean.class),
@@ -193,6 +247,17 @@ final class QuickstepProbe {
                     method(bar, "isLeftEdge", boolean.class), method(bar, "isRightEdge", boolean.class),
                     infoConstructor, method(Display.class, "getDisplayInfo", boolean.class, info),
                     field(info, "logicalWidth", int.class), field(info, "logicalHeight", int.class));
+        }
+
+        private static Method findHomeFinish(ClassLoader loader, Class<?> handler) {
+            try {
+                Class<?> launcherHandler = load(loader, "com.android.quickstep.LauncherSwipeHandlerV2");
+                return handler.isAssignableFrom(launcherHandler)
+                        ? method(launcherHandler, "finishRecentsControllerToHome", void.class, Runnable.class)
+                        : null;
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
+                return null;
+            }
         }
 
         int navigationAxis(Object target) throws ReflectiveOperationException {
