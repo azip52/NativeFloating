@@ -78,9 +78,8 @@ final class QuickstepProbe {
         try {
             int axis = targets.navigationAxis(handler);
             if (axis > 0) {
-                boolean overview = targets.motionPaused.getBoolean(handler);
                 OverviewSwipe gesture = gestures.computeIfAbsent(handler, ignored -> new OverviewSwipe());
-                gesture.observe(-displacement, axis, overview);
+                gesture.observe(-displacement, axis);
                 if (gesture.needsThresholdFeedback() && hasSingleRunningTask(handler)) {
                     gesture.requestThresholdFeedback();
                     boolean haptic = acknowledgeThreshold(handler);
@@ -150,7 +149,7 @@ final class QuickstepProbe {
     }
 
     private record Targets(Class<?> handler, Method displacement, Method endTarget, Method cancel,
-            Method invalidate, Field context, Field motionPaused, Field recentsView, Field gestureState,
+            Method invalidate, Field context, Field recentsView, Field gestureState,
             Method runningTasks, Field deviceState, Method navBarPosition, Method leftEdge,
             Method rightEdge, Constructor<?> displayInfo, Method readDisplayInfo, Field logicalWidth,
             Field logicalHeight) {
@@ -173,7 +172,7 @@ final class QuickstepProbe {
             return new Targets(handler, method(logic, "updateDisplacement", void.class, float.class),
                     endTarget, method(handler, "onGestureCancelled", void.class),
                     method(handler, "invalidateHandler", void.class), field(logic, "mContext", Context.class),
-                    field(handler, "mHasMotionEverBeenPaused", boolean.class), recentsView(handler),
+                    recentsView(handler),
                     field(logic, "mGestureState", gesture),
                     method(gesture, "getRunningTaskIds", int[].class, boolean.class),
                     field(handler, "mDeviceState", device), method(device, "getNavBarPosition", bar),

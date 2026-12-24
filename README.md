@@ -4,13 +4,13 @@ NativeFloating 是一个面向类原生 Android 的浮窗模块。用户从前�
 
 项目处于早期开发。首版以 Pixel 11 Pro XL 上的 Android 17（API 37）、手势导航和 Root + LSPosed 为开发及验收目标。
 
-当前构建 `0.1.0-dev.4` 用于验证 Pixel Launcher 上的连续上滑判定与阈值触觉提示。实际浮窗功能仍待接入。
+当前构建 `0.1.0-dev.5` 用于验证 Pixel Launcher 上的单段长上滑判定与阈值触觉提示。实际浮窗功能仍待接入。
 
 ## 唯一触发入口
 
-1. 最近一次有效触摸落在主屏的可接管前台全屏应用中时，从系统导航区域向上滑，进入原生最近任务概览。
-2. 保持同一根手指不松开，继续沿原生导航方向上滑。总位移须超过当前导航轴长度的 **25%**，概览出现后还须继续移动至少 **0.5%**。单应用手势首次同时满足两段距离要求时，立刻发出一次较长、较明显的长按触感，遵循系统触觉设置。
-3. 松手时，只有仍符合两段距离要求且目标任务有效，才将手势开始时的前台任务转成浮窗。回拖到阈值以内、取消手势或接管失败时，交由系统完成原生手势。
+1. 最近一次有效触摸落在主屏的可接管前台全屏应用中时，从系统导航区域开始一次连续上滑。普通打开最近任务的短滑保持系统行为。
+2. 从底部滑到距屏幕顶部约 **三分之一** 的位置时，单应用手势达到触发线，立刻发出一次较长、较明显的长按触感，遵循系统触觉设置。判定使用同一手势的累计位移，阈值为当前导航轴长度的 **三分之二**。
+3. 松手时，只有仍达到这条触发线、原生手势允许接管且目标任务有效，才将手势开始时的前台任务转成浮窗。回拖到阈值以内、取消手势或接管失败时，交由系统完成原生手势。
 
 已打开的侧边图标仅用于恢复对应浮窗。创建浮窗统一从上述手势进入。
 
@@ -65,11 +65,11 @@ NativeFloating 是一个面向类原生 Android 的浮窗模块。用户从前�
 
 每次 GitHub Actions 构建成功后，从对应运行下载 APK，使用 ADB 的常规安装流程部署到 Pixel 11 Pro XL，并核对安装回执。设备拒绝安装时记录原因。安装完成后，由用户手动在 Xposed 中启用模块、重启测试机并测试。本机通过 PowerShell 7 和 ADB 执行这些操作。
 
-诊断构建的包名为 `io.github.azip52.nativefloating`，Xposed 作用域为 Pixel Launcher。启用并重启后，分别试一次直接回桌面、普通进入最近任务，以及进入概览后继续上滑再松手。可通过 `adb logcat -d -s NativeFloating` 对照手指按住时的 `QUICKSTEP_THRESHOLD` 和松手时的 `QUICKSTEP_CANDIDATE`。这个阶段三个动作仍按 Pixel Launcher 的原生行为结束。
+诊断构建的包名为 `io.github.azip52.nativefloating`，Xposed 作用域为 Pixel Launcher。启用并重启后，分别试一次直接回桌面、普通进入最近任务，以及从底部连续滑到屏幕上方三分之一处再松手。可通过 `adb logcat -d -s NativeFloating` 对照手指按住时的 `QUICKSTEP_THRESHOLD` 和松手时的 `QUICKSTEP_CANDIDATE`。这个阶段三个动作仍按 Pixel Launcher 的原生行为结束。
 
 ## 参考代码
 
-- **NativeComplements**（`f2c354c`，Apache-2.0）。参考最近任务手势的跟踪、松手交接、原生任务接管和固定逻辑视口。NativeFloating 的准入额外要求先进入概览阶段。[SwipeMini.java](https://github.com/AIXINJUELUOAI/NativeComplements/blob/f2c354c47d904bf51521fcf08506db75d26f219e/app/src/main/java/dev/local/sunwindowdemo/features/floatingwindow/legacy/SwipeMini.java) · [ServerViewport.java](https://github.com/AIXINJUELUOAI/NativeComplements/blob/f2c354c47d904bf51521fcf08506db75d26f219e/app/src/main/java/dev/local/sunwindowdemo/features/floatingwindow/legacy/ServerViewport.java) · [浮窗架构](https://github.com/AIXINJUELUOAI/NativeComplements/blob/f2c354c47d904bf51521fcf08506db75d26f219e/docs/adaptation/floating-window.md) · [NOTICE](https://github.com/AIXINJUELUOAI/NativeComplements/blob/f2c354c47d904bf51521fcf08506db75d26f219e/NOTICE.md)
+- **NativeComplements**（`f2c354c`，Apache-2.0）。参考最近任务手势的跟踪、松手交接、原生任务接管和固定逻辑视口。NativeFloating 使用导航轴三分之二处的单一触发线。[SwipeMini.java](https://github.com/AIXINJUELUOAI/NativeComplements/blob/f2c354c47d904bf51521fcf08506db75d26f219e/app/src/main/java/dev/local/sunwindowdemo/features/floatingwindow/legacy/SwipeMini.java) · [ServerViewport.java](https://github.com/AIXINJUELUOAI/NativeComplements/blob/f2c354c47d904bf51521fcf08506db75d26f219e/app/src/main/java/dev/local/sunwindowdemo/features/floatingwindow/legacy/ServerViewport.java) · [浮窗架构](https://github.com/AIXINJUELUOAI/NativeComplements/blob/f2c354c47d904bf51521fcf08506db75d26f219e/docs/adaptation/floating-window.md) · [NOTICE](https://github.com/AIXINJUELUOAI/NativeComplements/blob/f2c354c47d904bf51521fcf08506db75d26f219e/NOTICE.md)
 - **VirtualStage**（`4ff6b69`，GPL-3.0）。参考等比缩放、对侧锚定、边界约束与侧边图标定位。[FloatingPreviewMath.kt](https://github.com/Linoleic/VirtualStage/blob/4ff6b699b715fc9dd973a065464247a251fea83c/app/src/main/java/com/virtualstage/service/FloatingPreviewMath.kt) · [FloatingPreviewService.kt](https://github.com/Linoleic/VirtualStage/blob/4ff6b699b715fc9dd973a065464247a251fea83c/app/src/main/java/com/virtualstage/service/FloatingPreviewService.kt)
 
 ## 开源许可证
