@@ -23,4 +23,17 @@ public final class DragPlacementTest {
         assertEquals(660, DragPlacement.scaledWidth(600, 1920, 960, 60, 30, 300, 900));
         assertEquals(500, DragPlacement.scaledWidth(600, 1080, 2160, 100, 200, 550, 500));
     }
+
+    @Test
+    public void landscapeAndPortraitFitTheAvailableAreaWithoutChangingAspect() {
+        assertEquals(605, DragPlacement.fittingWidth(605, 2404, 1080, 1080, 2020));
+        assertEquals(494, DragPlacement.fittingWidth(800, 1080, 2404, 900, 1100));
+        assertEquals(605, DragPlacement.fittingWidth(605, 2404, 1080, 900, 500));
+    }
+
+    @Test
+    public void restoredCaptionUsesTheSameHeightAsTheScaledCaption() {
+        assertEquals(58, DragPlacement.captionHeight(117, 300, 605));
+        assertEquals(117, DragPlacement.captionHeight(117, 605, 605));
+    }
 }

@@ -15,6 +15,16 @@ final class DragPlacement {
         return clamp(startWidth + (int) Math.round(projected), Math.min(minWidth, maxWidth), maxWidth);
     }
 
+    static int fittingWidth(int requestedWidth, int logicalWidth, int logicalHeight,
+            int availableWidth, int availableHeight) {
+        int widthAtHeight = (int) ((long) availableHeight * logicalWidth / logicalHeight);
+        return Math.min(logicalWidth, Math.min(requestedWidth, Math.min(availableWidth, widthAtHeight)));
+    }
+
+    static int captionHeight(int nominalHeight, int windowWidth, int nominalWidth) {
+        return Math.max(1, Math.round((float) nominalHeight * windowWidth / nominalWidth));
+    }
+
     static int nearestSlot(int desired, int minimum, int maximum, int spacing, int[] occupied) {
         int preferred = clamp(desired, minimum, maximum);
         if (available(preferred, spacing, occupied)) {

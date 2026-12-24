@@ -23,6 +23,7 @@ final class FreeformControls {
 
     private final WindowManager windows;
     private final WindowManager.LayoutParams params;
+    private final int buttonSize;
     private final LinearLayout toolbar;
     private final DragHandle handle;
     private final DragTouch dragTouch;
@@ -43,6 +44,7 @@ final class FreeformControls {
         Context windowContext = launcher.createWindowContext(display, type, null);
         windows = windowContext.getSystemService(WindowManager.class);
         int size = Math.round(48 * windowContext.getResources().getDisplayMetrics().density);
+        buttonSize = size;
         params = new WindowManager.LayoutParams(size, size, type,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                         | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
@@ -94,12 +96,29 @@ final class FreeformControls {
         if (attached && lastBounds.equals(taskBounds) && lastSafeBounds.equals(safe)) {
             return false;
         }
-        if (safe.width() < 3 * params.height || safe.height() < params.height) {
+        if (safe.width() < 3 * buttonSize || safe.height() < buttonSize) {
             hide();
             return false;
         }
 
-        params.width = Math.min(safe.width(), Math.max(4 * params.height, taskBounds.width()));
+        if (leftCorner == null) {
+            params.height = buttonSize;
+            params.width = Math.min(safe.width(), Math.max(4 * buttonSize, taskBounds.width()));
+        } else {
+            int displayWidth = windows.getMaximumWindowMetrics().getBounds().width();
+            int nominalWidth = Math.max(4 * buttonSize, Math.round(displayWidth * 0.56f));
+            params.width = taskBounds.width();
+            params.height = DragPlacement.captionHeight(buttonSize, params.width, nominalWidth);
+            for (int i = 0; i < toolbar.getChildCount(); i++) {
+                View item = toolbar.getChildAt(i);
+                var layout = (LinearLayout.LayoutParams) item.getLayoutParams();
+                layout.height = params.height;
+                if (item != handle) {
+                    layout.width = params.height;
+                }
+                item.setLayoutParams(layout);
+            }
+        }
         params.x = Math.max(safe.left, Math.min(taskBounds.left, safe.right - params.width));
         params.y = Math.max(safe.top, Math.min(taskBounds.top - params.height, safe.bottom - params.height));
         boolean newlyAttached = !attached;

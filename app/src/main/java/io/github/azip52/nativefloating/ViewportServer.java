@@ -8,6 +8,7 @@ import android.graphics.Rect;
 import android.os.Binder;
 import android.os.Handler;
 import android.os.IBinder;
+import android.os.IInterface;
 import android.os.Looper;
 import android.os.Parcel;
 import android.util.Log;
@@ -16,8 +17,9 @@ import android.view.WindowManager;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.util.HashMap;
+import java.util.ArrayList;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
@@ -29,7 +31,8 @@ final class ViewportServer {
     private static final int FULLSCREEN = 1;
     private static final int FREEFORM = 5;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final HashMap<IBinder, Lease> leases = new HashMap<>();
+    private final Map<IBinder, Lease> leases = new ConcurrentHashMap<>();
+    private final ViewportLayout clientLayout;
     private final Class<?> taskType;
     private final Class<?> taskDisplayArea;
     private final Field atmService;
@@ -39,6 +42,7 @@ final class ViewportServer {
     private final Field taskUser;
     private final Field windowMap;
     private final Field windowAttrs;
+    private final Field transitionController;
     private final Method fromBinder;
     private final Method getParent;
     private final Method getBounds;
@@ -49,6 +53,7 @@ final class ViewportServer {
     private final Method getSurface;
     private final Method windowUid;
     private final Method windowVisible;
+    private final Method windowTask;
     private final Method windowPosition;
     private final Constructor<?> transaction;
     private final Method isValid;
@@ -59,9 +64,30 @@ final class ViewportServer {
     private final Method setTaskBounds;
     private final Method setTaskMode;
     private final Method setAlwaysOnTop;
+    private final Method inPlayingTransition;
     private volatile int launcherUid = -1;
+    private volatile Object liveWm;
+    private volatile Object liveLock;
 
-    private record Lease(IBinder owner, IBinder.DeathRecipient death, Object task, Rect logical, Rect visual) {}
+    private static final class Lease {
+        final IBinder owner;
+        final IBinder.DeathRecipient death;
+        final Object task;
+        final ViewportLayout.Snapshot snapshot;
+        final Rect visual = new Rect();
+        boolean repaired;
+
+        Lease(IBinder owner, IBinder.DeathRecipient death, Object task, ViewportLayout.Snapshot snapshot) {
+            this.owner = owner;
+            this.death = death;
+            this.task = task;
+            this.snapshot = snapshot;
+        }
+
+        Rect logical() {
+            return snapshot.logical();
+        }
+    }
 
     private ViewportServer(ClassLoader loader) throws ReflectiveOperationException {
         Class<?> controller = type(loader, "com.android.server.wm.WindowOrganizerController");
@@ -80,6 +106,7 @@ final class ViewportServer {
         taskUser = field(taskType, "mUserId");
         windowMap = field(wm, "mWindowMap");
         windowAttrs = field(window, "mAttrs");
+        transitionController = field(container, "mTransitionController");
         fromBinder = method(container, "fromBinder", IBinder.class);
         getParent = method(container, "getParent");
         getBounds = method(container, "getBounds");
@@ -90,6 +117,7 @@ final class ViewportServer {
         getSurface = method(container, "getSurfaceControl");
         windowUid = method(window, "getOwningUid");
         windowVisible = method(window, "isVisible");
+        windowTask = method(window, "getTask");
         windowPosition = method(window, "transformFrameToSurfacePosition", int.class, int.class, Point.class);
         transaction = tx.getConstructor();
         isValid = method(surface, "isValid");
@@ -100,10 +128,13 @@ final class ViewportServer {
         setTaskBounds = method(taskType, "setBounds", Rect.class);
         setTaskMode = method(taskType, "setWindowingMode", int.class);
         setAlwaysOnTop = method(taskType, "setAlwaysOnTop", boolean.class);
+        inPlayingTransition = method(type(loader, "com.android.server.wm.TransitionController"),
+                "inPlayingTransition", container);
+        clientLayout = new ViewportLayout(this, loader);
     }
 
     static void install(XposedModule module, ClassLoader loader) {
-        XposedInterface.HookHandle transitionHook = null;
+        var hooks = new ArrayList<XposedInterface.HookHandle>();
         try {
             ViewportServer server = new ViewportServer(loader);
             Class<?> transition = type(loader, "com.android.server.wm.Transition");
@@ -113,24 +144,25 @@ final class ViewportServer {
             Method reset = method(transition, "resetSurfaceTransform", tx, container, surface);
             Method onTransact = method(type(loader, "com.android.server.wm.WindowOrganizerController"),
                     "onTransact", int.class, Parcel.class, Parcel.class, int.class);
-            transitionHook = module.hook(reset).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+            server.clientLayout.install(module, hooks);
+            hooks.add(module.hook(reset).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
                         Object result = chain.proceed();
                         server.onTransitionReset(chain.getArg(0), chain.getArg(1), chain.getArg(2));
                         return result;
-                    });
-            module.hook(onTransact).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    }));
+            hooks.add(module.hook(onTransact).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
                         if ((Integer) chain.getArg(0) != ViewportWire.TRANSACTION) {
                             return chain.proceed();
                         }
                         return server.onCommand(chain.getThisObject(), (Parcel) chain.getArg(1),
                                 (Parcel) chain.getArg(2));
-                    });
+                    }));
             Log.i(TAG, "VIEWPORT_SERVER_READY");
         } catch (ReflectiveOperationException | RuntimeException unavailable) {
-            if (transitionHook != null) {
-                transitionHook.unhook();
+            for (var hook : hooks) {
+                hook.unhook();
             }
             Log.w(TAG, "VIEWPORT_SERVER_UNAVAILABLE", unavailable);
         }
@@ -164,23 +196,33 @@ final class ViewportServer {
             }
             data.enforceNoDataAvail();
             Object lock = lockField.get(atm);
-            boolean done;
+            int status;
+            Rect captured = null;
             synchronized (lock) {
-                done = switch (command) {
-                    case ViewportWire.START -> start(token, owner, visual, lock);
+                liveWm = windowManager.get(atm);
+                liveLock = lock;
+                if (command == ViewportWire.CAPTURE) {
+                    captured = capture(token, owner, lock);
+                }
+                status = switch (command) {
+                    case ViewportWire.CAPTURE -> result(captured != null);
+                    case ViewportWire.START -> result(start(token, owner, visual));
                     case ViewportWire.PRESENT -> present(token, owner, visual, windowManager.get(atm), uid, chrome);
-                    case ViewportWire.STOP -> stop(token, owner);
-                    default -> false;
+                    case ViewportWire.STOP -> result(stop(token, owner));
+                    default -> ViewportWire.REJECTED;
                 };
             }
             reply.writeNoException();
-            reply.writeBoolean(done);
+            reply.writeInt(status);
+            if (captured != null) {
+                reply.writeTypedObject(captured, 0);
+            }
             return true;
         } catch (ReflectiveOperationException | PackageManager.NameNotFoundException | RuntimeException
                 | android.os.RemoteException failure) {
             Log.w(TAG, "VIEWPORT_COMMAND_FAILED", failure);
             reply.writeNoException();
-            reply.writeBoolean(false);
+            reply.writeInt(ViewportWire.REJECTED);
             return true;
         }
     }
@@ -202,57 +244,76 @@ final class ViewportServer {
         return true;
     }
 
-    private boolean start(IBinder token, IBinder owner, Rect visual, Object lock)
+    private Rect capture(IBinder token, IBinder owner, Object lock)
             throws ReflectiveOperationException, android.os.RemoteException {
         Object task = fromBinder.invoke(null, token);
         if (!taskType.isInstance(task) || !taskDisplayArea.isInstance(getParent.invoke(task))
                 || taskUser.getInt(task) != 0 || (Integer) getDisplayId.invoke(getDisplayContent.invoke(task)) != 0
                 || (Integer) getActivityType.invoke(task) != 1 || (Integer) getMode.invoke(task) != FULLSCREEN) {
-            return false;
-        }
-        Rect logical = new Rect((Rect) getBounds.invoke(task));
-        if (!validPose(task, logical, visual)) {
-            return false;
+            return null;
         }
         Lease previous = leases.get(token);
         if (previous != null) {
-            if (!previous.owner.equals(owner)) {
-                return false;
-            }
-            previous.visual.set(visual);
-            return true;
+            return previous.owner.equals(owner) ? new Rect(previous.logical()) : null;
         }
         if (leases.size() >= 3) {
-            return false;
+            return null;
+        }
+        ViewportLayout.Snapshot snapshot = clientLayout.capture(task, (Rect) getBounds.invoke(task));
+        if (snapshot == null || snapshot.logical().isEmpty()) {
+            return null;
         }
         IBinder.DeathRecipient death = () -> main.post(() -> releaseOwner(lock, token, owner));
         owner.linkToDeath(death, 0);
-        leases.put(token, new Lease(owner, death, task, logical, new Rect(visual)));
+        leases.put(token, new Lease(owner, death, task, snapshot));
+        return new Rect(snapshot.logical());
+    }
+
+    private boolean start(IBinder token, IBinder owner, Rect visual) throws ReflectiveOperationException {
+        Lease lease = leases.get(token);
+        if (lease == null || !lease.owner.equals(owner) || (Integer) getMode.invoke(lease.task) != FULLSCREEN
+                || !sameAspect(lease.logical(), visual)) {
+            return false;
+        }
+        lease.repaired = false;
+        lease.visual.set(visual);
         return true;
     }
 
-    private boolean present(IBinder token, IBinder owner, Rect visual, Object wm, int uid,
+    private int present(IBinder token, IBinder owner, Rect visual, Object wm, int uid,
             ViewportWire.Chrome[] chrome) throws ReflectiveOperationException {
         Lease lease = leases.get(token);
-        if (lease == null || !lease.owner.equals(owner) || !usable(lease)
-                || !validPose(lease.task, lease.logical, visual)) {
-            return false;
+        if (lease == null || !lease.owner.equals(owner) || (Integer) getMode.invoke(lease.task) != FREEFORM
+                || !validPose(lease.task, lease.logical(), visual)) {
+            return ViewportWire.REJECTED;
+        }
+        if ((Boolean) inPlayingTransition.invoke(transitionController.get(lease.task), lease.task)) {
+            return ViewportWire.BUSY;
+        }
+        if (!usable(lease)) {
+            // Display rotation can replace the requested task bounds while leaving its mode intact.
+            if (lease.repaired || !taskDisplayArea.isInstance(getParent.invoke(lease.task))) {
+                return ViewportWire.REJECTED;
+            }
+            lease.repaired = true;
+            setTaskBounds.invoke(lease.task, new Rect(lease.logical()));
+            return ViewportWire.BUSY;
         }
         Object taskSurface = getSurface.invoke(lease.task);
         if (!validSurface(taskSurface)) {
-            return false;
+            return ViewportWire.BUSY;
         }
         Object tx = transaction.newInstance();
         try {
-            setPresentation(tx, taskSurface, lease.task, lease.logical, visual);
+            setPresentation(tx, taskSurface, lease.task, lease.logical(), visual);
             for (ViewportWire.Chrome item : chrome) {
                 if (!positionChrome(tx, wm, uid, item)) {
-                    return false;
+                    return ViewportWire.BUSY;
                 }
             }
             apply.invoke(tx);
             lease.visual.set(visual);
-            return true;
+            return ViewportWire.APPLIED;
         } finally {
             closeTransaction(tx);
         }
@@ -288,9 +349,12 @@ final class ViewportServer {
 
     private boolean validPose(Object task, Rect logical, Rect visual) throws ReflectiveOperationException {
         Object parent = getParent.invoke(task);
-        return parent != null && visual != null && !visual.isEmpty() && !logical.isEmpty()
+        return parent != null && sameAspect(logical, visual) && ((Rect) getBounds.invoke(parent)).contains(visual);
+    }
+
+    private boolean sameAspect(Rect logical, Rect visual) {
+        return visual != null && !visual.isEmpty() && !logical.isEmpty()
                 && visual.width() <= logical.width() && visual.height() <= logical.height()
-                && ((Rect) getBounds.invoke(parent)).contains(visual)
                 && Math.abs(visual.height() - (double) visual.width() * logical.height() / logical.width()) <= 2;
     }
 
@@ -300,7 +364,7 @@ final class ViewportServer {
             return false;
         }
         Rect current = (Rect) getBounds.invoke(lease.task);
-        return current.width() == lease.logical.width() && current.height() == lease.logical.height();
+        return current.width() == lease.logical().width() && current.height() == lease.logical().height();
     }
 
     private boolean validSurface(Object surface) throws ReflectiveOperationException {
@@ -323,13 +387,49 @@ final class ViewportServer {
         // The transition builds its finishing transaction under the WM lock.
         try {
             for (Lease lease : leases.values()) {
-                if (lease.task == task && usable(lease) && validSurface(surface)) {
-                    setPresentation(tx, surface, task, lease.logical, lease.visual);
+                if (lease.task == task && usable(lease) && validSurface(surface)
+                        && validPose(task, lease.logical(), lease.visual)) {
+                    setPresentation(tx, surface, task, lease.logical(), lease.visual);
                     return;
                 }
             }
         } catch (ReflectiveOperationException | RuntimeException failure) {
             Log.w(TAG, "VIEWPORT_TRANSITION_FAILED", failure);
+        }
+    }
+
+    boolean hasActiveLayouts() {
+        return !leases.isEmpty();
+    }
+
+    ViewportLayout.Active layoutForTask(Object task) throws ReflectiveOperationException {
+        Object lock = liveLock;
+        if (task == null || lock == null || leases.isEmpty()) {
+            return null;
+        }
+        synchronized (lock) {
+            return layoutForTaskLocked(task);
+        }
+    }
+
+    private ViewportLayout.Active layoutForTaskLocked(Object task) throws ReflectiveOperationException {
+        for (Lease lease : leases.values()) {
+            if (lease.task == task && !lease.visual.isEmpty() && (Integer) getMode.invoke(task) == FREEFORM) {
+                return new ViewportLayout.Active(lease.snapshot, new Rect((Rect) getBounds.invoke(task)),
+                        new Rect(lease.visual));
+            }
+        }
+        return null;
+    }
+
+    ViewportLayout.Active layoutForWindow(Object client) throws ReflectiveOperationException {
+        Object lock = liveLock;
+        if (!(client instanceof IInterface window) || lock == null || leases.isEmpty()) {
+            return null;
+        }
+        synchronized (lock) {
+            Object state = ((Map<?, ?>) windowMap.get(liveWm)).get(window.asBinder());
+            return state == null ? null : layoutForTaskLocked(windowTask.invoke(state));
         }
     }
 
@@ -386,13 +486,13 @@ final class ViewportServer {
         return Class.forName(name, false, loader);
     }
 
-    private static Field field(Class<?> type, String name) throws NoSuchFieldException {
+    static Field field(Class<?> type, String name) throws NoSuchFieldException {
         Field result = type.getDeclaredField(name);
         result.setAccessible(true);
         return result;
     }
 
-    private static Method method(Class<?> type, String name, Class<?>... parameters) throws NoSuchMethodException {
+    static Method method(Class<?> type, String name, Class<?>... parameters) throws NoSuchMethodException {
         for (Class<?> owner = type; owner != null; owner = owner.getSuperclass()) {
             try {
                 Method result = owner.getDeclaredMethod(name, parameters);
@@ -403,5 +503,9 @@ final class ViewportServer {
             }
         }
         throw new NoSuchMethodException(type.getName() + "." + name);
+    }
+
+    private static int result(boolean success) {
+        return success ? ViewportWire.APPLIED : ViewportWire.REJECTED;
     }
 }

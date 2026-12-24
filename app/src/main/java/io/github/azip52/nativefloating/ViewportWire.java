@@ -8,11 +8,17 @@ import android.os.RemoteException;
 
 /** The private presentation extension on the existing window organizer Binder. */
 final class ViewportWire {
-    static final String DESCRIPTOR = "io.github.azip52.nativefloating.viewport.v1";
+    static final String DESCRIPTOR = "io.github.azip52.nativefloating.viewport.v2";
     static final int TRANSACTION = IBinder.LAST_CALL_TRANSACTION - 1741;
     static final int START = 1;
     static final int PRESENT = 2;
     static final int STOP = 3;
+    static final int CAPTURE = 4;
+    static final int REJECTED = 0;
+    static final int APPLIED = 1;
+    static final int BUSY = 2;
+
+    private record Response(int status, Rect viewport) {}
 
     record Chrome(IBinder window, Rect frame, float scale) {
         void writeTo(Parcel data) {
@@ -31,7 +37,15 @@ final class ViewportWire {
         organizer = ((IInterface) getter.invoke(null)).asBinder();
     }
 
-    boolean send(int action, IBinder task, Rect visual, IBinder owner, Chrome... chrome) {
+    Rect capture(IBinder task, IBinder owner) {
+        return request(CAPTURE, task, null, owner).viewport;
+    }
+
+    int send(int action, IBinder task, Rect visual, IBinder owner, Chrome... chrome) {
+        return request(action, task, visual, owner, chrome).status;
+    }
+
+    private Response request(int action, IBinder task, Rect visual, IBinder owner, Chrome... chrome) {
         Parcel data = Parcel.obtain();
         Parcel reply = Parcel.obtain();
         try {
@@ -46,11 +60,13 @@ final class ViewportWire {
             }
             if (organizer.transact(TRANSACTION, data, reply, 0)) {
                 reply.readException();
-                return reply.readBoolean();
+                int status = reply.readInt();
+                return new Response(status, action == CAPTURE && status == APPLIED
+                        ? reply.readTypedObject(Rect.CREATOR) : null);
             }
-            return false;
+            return new Response(REJECTED, null);
         } catch (RemoteException | RuntimeException unavailable) {
-            return false;
+            return new Response(REJECTED, null);
         } finally {
             reply.recycle();
             data.recycle();
