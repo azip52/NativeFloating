@@ -8,6 +8,13 @@ final class DragPlacement {
         return Math.max(minimum, Math.min(desired, maximum));
     }
 
+    static int scaledWidth(int startWidth, int logicalWidth, int logicalHeight, int outward, int down,
+            int minWidth, int maxWidth) {
+        double heightPerWidth = (double) logicalHeight / logicalWidth;
+        double projected = (outward + down * heightPerWidth) / (1 + heightPerWidth * heightPerWidth);
+        return clamp(startWidth + (int) Math.round(projected), Math.min(minWidth, maxWidth), maxWidth);
+    }
+
     static int nearestSlot(int desired, int minimum, int maximum, int spacing, int[] occupied) {
         int preferred = clamp(desired, minimum, maximum);
         if (available(preferred, spacing, occupied)) {

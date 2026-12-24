@@ -22,6 +22,13 @@ public final class NativeFloatingModule extends XposedModule {
     }
 
     @Override
+    public void onSystemServerStarting(SystemServerStartingParam param) {
+        if (Build.VERSION.SDK_INT == 37) {
+            ViewportServer.install(this, param.getClassLoader());
+        }
+    }
+
+    @Override
     public synchronized void onPackageReady(PackageReadyParam param) {
         if (attempted || !PIXEL_LAUNCHER.equals(param.getPackageName())) {
             return;

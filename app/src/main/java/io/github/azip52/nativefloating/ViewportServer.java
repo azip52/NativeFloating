@@ -1,0 +1,407 @@
+package io.github.azip52.nativefloating;
+
+import android.content.Context;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
+import android.graphics.Point;
+import android.graphics.Rect;
+import android.os.Binder;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.Parcel;
+import android.util.Log;
+import android.view.WindowManager;
+
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.HashMap;
+import java.util.Map;
+
+import io.github.libxposed.api.XposedInterface;
+import io.github.libxposed.api.XposedModule;
+
+/** Composes the owned task and its launcher controls in one SurfaceFlinger transaction. */
+final class ViewportServer {
+    private static final String TAG = "NativeFloating";
+    private static final String LAUNCHER = "com.google.android.apps.nexuslauncher";
+    private static final int FULLSCREEN = 1;
+    private static final int FREEFORM = 5;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final HashMap<IBinder, Lease> leases = new HashMap<>();
+    private final Class<?> taskType;
+    private final Class<?> taskDisplayArea;
+    private final Field atmService;
+    private final Field contextField;
+    private final Field lockField;
+    private final Field windowManager;
+    private final Field taskUser;
+    private final Field windowMap;
+    private final Field windowAttrs;
+    private final Method fromBinder;
+    private final Method getParent;
+    private final Method getBounds;
+    private final Method getDisplayContent;
+    private final Method getDisplayId;
+    private final Method getMode;
+    private final Method getActivityType;
+    private final Method getSurface;
+    private final Method windowUid;
+    private final Method windowVisible;
+    private final Method windowPosition;
+    private final Constructor<?> transaction;
+    private final Method isValid;
+    private final Method position;
+    private final Method scale;
+    private final Method crop;
+    private final Method apply;
+    private final Method setTaskBounds;
+    private final Method setTaskMode;
+    private final Method setAlwaysOnTop;
+    private volatile int launcherUid = -1;
+
+    private record Lease(IBinder owner, IBinder.DeathRecipient death, Object task, Rect logical, Rect visual) {}
+
+    private ViewportServer(ClassLoader loader) throws ReflectiveOperationException {
+        Class<?> controller = type(loader, "com.android.server.wm.WindowOrganizerController");
+        Class<?> atm = type(loader, "com.android.server.wm.ActivityTaskManagerService");
+        Class<?> container = type(loader, "com.android.server.wm.WindowContainer");
+        Class<?> window = type(loader, "com.android.server.wm.WindowState");
+        Class<?> wm = type(loader, "com.android.server.wm.WindowManagerService");
+        Class<?> surface = type(loader, "android.view.SurfaceControl");
+        Class<?> tx = type(loader, "android.view.SurfaceControl$Transaction");
+        taskType = type(loader, "com.android.server.wm.Task");
+        taskDisplayArea = type(loader, "com.android.server.wm.TaskDisplayArea");
+        atmService = field(controller, "mService");
+        contextField = field(atm, "mContext");
+        lockField = field(atm, "mGlobalLock");
+        windowManager = field(atm, "mWindowManager");
+        taskUser = field(taskType, "mUserId");
+        windowMap = field(wm, "mWindowMap");
+        windowAttrs = field(window, "mAttrs");
+        fromBinder = method(container, "fromBinder", IBinder.class);
+        getParent = method(container, "getParent");
+        getBounds = method(container, "getBounds");
+        getDisplayContent = method(container, "getDisplayContent");
+        getDisplayId = method(type(loader, "com.android.server.wm.DisplayContent"), "getDisplayId");
+        getMode = method(container, "getWindowingMode");
+        getActivityType = method(container, "getActivityType");
+        getSurface = method(container, "getSurfaceControl");
+        windowUid = method(window, "getOwningUid");
+        windowVisible = method(window, "isVisible");
+        windowPosition = method(window, "transformFrameToSurfacePosition", int.class, int.class, Point.class);
+        transaction = tx.getConstructor();
+        isValid = method(surface, "isValid");
+        position = method(tx, "setPosition", surface, float.class, float.class);
+        scale = method(tx, "setScale", surface, float.class, float.class);
+        crop = method(tx, "setWindowCrop", surface, int.class, int.class);
+        apply = method(tx, "apply");
+        setTaskBounds = method(taskType, "setBounds", Rect.class);
+        setTaskMode = method(taskType, "setWindowingMode", int.class);
+        setAlwaysOnTop = method(taskType, "setAlwaysOnTop", boolean.class);
+    }
+
+    static void install(XposedModule module, ClassLoader loader) {
+        XposedInterface.HookHandle transitionHook = null;
+        try {
+            ViewportServer server = new ViewportServer(loader);
+            Class<?> transition = type(loader, "com.android.server.wm.Transition");
+            Class<?> container = type(loader, "com.android.server.wm.WindowContainer");
+            Class<?> surface = type(loader, "android.view.SurfaceControl");
+            Class<?> tx = type(loader, "android.view.SurfaceControl$Transaction");
+            Method reset = method(transition, "resetSurfaceTransform", tx, container, surface);
+            Method onTransact = method(type(loader, "com.android.server.wm.WindowOrganizerController"),
+                    "onTransact", int.class, Parcel.class, Parcel.class, int.class);
+            transitionHook = module.hook(reset).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        server.onTransitionReset(chain.getArg(0), chain.getArg(1), chain.getArg(2));
+                        return result;
+                    });
+            module.hook(onTransact).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        if ((Integer) chain.getArg(0) != ViewportWire.TRANSACTION) {
+                            return chain.proceed();
+                        }
+                        return server.onCommand(chain.getThisObject(), (Parcel) chain.getArg(1),
+                                (Parcel) chain.getArg(2));
+                    });
+            Log.i(TAG, "VIEWPORT_SERVER_READY");
+        } catch (ReflectiveOperationException | RuntimeException unavailable) {
+            if (transitionHook != null) {
+                transitionHook.unhook();
+            }
+            Log.w(TAG, "VIEWPORT_SERVER_UNAVAILABLE", unavailable);
+        }
+    }
+
+    private boolean onCommand(Object controller, Parcel data, Parcel reply) {
+        if (reply == null) {
+            return false;
+        }
+        try {
+            Object atm = atmService.get(controller);
+            Context context = (Context) contextField.get(atm);
+            int uid = Binder.getCallingUid();
+            if (!authorized(context, uid)) {
+                return false;
+            }
+            data.enforceInterface(ViewportWire.DESCRIPTOR);
+            int command = data.readInt();
+            IBinder token = data.readStrongBinder();
+            Rect visual = data.readTypedObject(Rect.CREATOR);
+            IBinder owner = data.readStrongBinder();
+            int count = data.readInt();
+            if (token == null || owner == null || count < 0 || count > 3
+                    || (command != ViewportWire.PRESENT && count != 0)) {
+                return false;
+            }
+            var chrome = new ViewportWire.Chrome[count];
+            for (int i = 0; i < count; i++) {
+                chrome[i] = new ViewportWire.Chrome(data.readStrongBinder(),
+                        data.readTypedObject(Rect.CREATOR), data.readFloat());
+            }
+            data.enforceNoDataAvail();
+            Object lock = lockField.get(atm);
+            boolean done;
+            synchronized (lock) {
+                done = switch (command) {
+                    case ViewportWire.START -> start(token, owner, visual, lock);
+                    case ViewportWire.PRESENT -> present(token, owner, visual, windowManager.get(atm), uid, chrome);
+                    case ViewportWire.STOP -> stop(token, owner);
+                    default -> false;
+                };
+            }
+            reply.writeNoException();
+            reply.writeBoolean(done);
+            return true;
+        } catch (ReflectiveOperationException | PackageManager.NameNotFoundException | RuntimeException
+                | android.os.RemoteException failure) {
+            Log.w(TAG, "VIEWPORT_COMMAND_FAILED", failure);
+            reply.writeNoException();
+            reply.writeBoolean(false);
+            return true;
+        }
+    }
+
+    private boolean authorized(Context context, int uid) throws PackageManager.NameNotFoundException {
+        if (uid == launcherUid) {
+            return true;
+        }
+        if (context == null || context.checkCallingPermission("android.permission.MANAGE_ACTIVITY_TASKS")
+                != PackageManager.PERMISSION_GRANTED) {
+            return false;
+        }
+        ApplicationInfo launcher = context.getPackageManager().getApplicationInfo(LAUNCHER, 0);
+        if (launcher.uid != uid
+                || (launcher.flags & (ApplicationInfo.FLAG_SYSTEM | ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) == 0) {
+            return false;
+        }
+        launcherUid = uid;
+        return true;
+    }
+
+    private boolean start(IBinder token, IBinder owner, Rect visual, Object lock)
+            throws ReflectiveOperationException, android.os.RemoteException {
+        Object task = fromBinder.invoke(null, token);
+        if (!taskType.isInstance(task) || !taskDisplayArea.isInstance(getParent.invoke(task))
+                || taskUser.getInt(task) != 0 || (Integer) getDisplayId.invoke(getDisplayContent.invoke(task)) != 0
+                || (Integer) getActivityType.invoke(task) != 1 || (Integer) getMode.invoke(task) != FULLSCREEN) {
+            return false;
+        }
+        Rect logical = new Rect((Rect) getBounds.invoke(task));
+        if (!validPose(task, logical, visual)) {
+            return false;
+        }
+        Lease previous = leases.get(token);
+        if (previous != null) {
+            if (!previous.owner.equals(owner)) {
+                return false;
+            }
+            previous.visual.set(visual);
+            return true;
+        }
+        if (leases.size() >= 3) {
+            return false;
+        }
+        IBinder.DeathRecipient death = () -> main.post(() -> releaseOwner(lock, token, owner));
+        owner.linkToDeath(death, 0);
+        leases.put(token, new Lease(owner, death, task, logical, new Rect(visual)));
+        return true;
+    }
+
+    private boolean present(IBinder token, IBinder owner, Rect visual, Object wm, int uid,
+            ViewportWire.Chrome[] chrome) throws ReflectiveOperationException {
+        Lease lease = leases.get(token);
+        if (lease == null || !lease.owner.equals(owner) || !usable(lease)
+                || !validPose(lease.task, lease.logical, visual)) {
+            return false;
+        }
+        Object taskSurface = getSurface.invoke(lease.task);
+        if (!validSurface(taskSurface)) {
+            return false;
+        }
+        Object tx = transaction.newInstance();
+        try {
+            setPresentation(tx, taskSurface, lease.task, lease.logical, visual);
+            for (ViewportWire.Chrome item : chrome) {
+                if (!positionChrome(tx, wm, uid, item)) {
+                    return false;
+                }
+            }
+            apply.invoke(tx);
+            lease.visual.set(visual);
+            return true;
+        } finally {
+            closeTransaction(tx);
+        }
+    }
+
+    private boolean positionChrome(Object tx, Object wm, int uid, ViewportWire.Chrome item)
+            throws ReflectiveOperationException {
+        if (item.window() == null || item.frame() == null || item.frame().isEmpty()
+                || !Float.isFinite(item.scale()) || item.scale() < 0.2f || item.scale() > 3f) {
+            return false;
+        }
+        Object window = ((Map<?, ?>) windowMap.get(wm)).get(item.window());
+        if (window == null || (Integer) windowUid.invoke(window) != uid
+                || !(Boolean) windowVisible.invoke(window)) {
+            return false;
+        }
+        var attrs = (WindowManager.LayoutParams) windowAttrs.get(window);
+        if (attrs.type != WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                || !(attrs.getTitle().equals("NativeFloating controls")
+                || attrs.getTitle().equals("NativeFloating resize handle"))) {
+            return false;
+        }
+        Object surface = getSurface.invoke(window);
+        if (!validSurface(surface)) {
+            return false;
+        }
+        Point parentPosition = new Point();
+        windowPosition.invoke(window, item.frame().left, item.frame().top, parentPosition);
+        position.invoke(tx, surface, (float) parentPosition.x, (float) parentPosition.y);
+        scale.invoke(tx, surface, item.scale(), item.scale());
+        return true;
+    }
+
+    private boolean validPose(Object task, Rect logical, Rect visual) throws ReflectiveOperationException {
+        Object parent = getParent.invoke(task);
+        return parent != null && visual != null && !visual.isEmpty() && !logical.isEmpty()
+                && visual.width() <= logical.width() && visual.height() <= logical.height()
+                && ((Rect) getBounds.invoke(parent)).contains(visual)
+                && Math.abs(visual.height() - (double) visual.width() * logical.height() / logical.width()) <= 2;
+    }
+
+    private boolean usable(Lease lease) throws ReflectiveOperationException {
+        if (!taskDisplayArea.isInstance(getParent.invoke(lease.task))
+                || (Integer) getMode.invoke(lease.task) != FREEFORM) {
+            return false;
+        }
+        Rect current = (Rect) getBounds.invoke(lease.task);
+        return current.width() == lease.logical.width() && current.height() == lease.logical.height();
+    }
+
+    private boolean validSurface(Object surface) throws ReflectiveOperationException {
+        return surface != null && (Boolean) isValid.invoke(surface);
+    }
+
+    private void setPresentation(Object tx, Object surface, Object task, Rect logical, Rect visual)
+            throws ReflectiveOperationException {
+        Rect parent = (Rect) getBounds.invoke(getParent.invoke(task));
+        float factor = (float) visual.width() / logical.width();
+        position.invoke(tx, surface, (float) (visual.left - parent.left), (float) (visual.top - parent.top));
+        scale.invoke(tx, surface, factor, factor);
+        crop.invoke(tx, surface, logical.width(), logical.height());
+    }
+
+    private void onTransitionReset(Object tx, Object task, Object surface) {
+        if (!taskType.isInstance(task)) {
+            return;
+        }
+        // The transition builds its finishing transaction under the WM lock.
+        try {
+            for (Lease lease : leases.values()) {
+                if (lease.task == task && usable(lease) && validSurface(surface)) {
+                    setPresentation(tx, surface, task, lease.logical, lease.visual);
+                    return;
+                }
+            }
+        } catch (ReflectiveOperationException | RuntimeException failure) {
+            Log.w(TAG, "VIEWPORT_TRANSITION_FAILED", failure);
+        }
+    }
+
+    private boolean stop(IBinder token, IBinder owner) {
+        Lease lease = leases.get(token);
+        if (lease == null || !lease.owner.equals(owner)) {
+            return false;
+        }
+        leases.remove(token);
+        owner.unlinkToDeath(lease.death, 0);
+        return true;
+    }
+
+    private void releaseOwner(Object lock, IBinder token, IBinder owner) {
+        synchronized (lock) {
+            Lease lease = leases.get(token);
+            if (lease == null || !lease.owner.equals(owner)) {
+                return;
+            }
+            leases.remove(token);
+            try {
+                if (usable(lease)) {
+                    setAlwaysOnTop.invoke(lease.task, false);
+                    setTaskBounds.invoke(lease.task, new Object[]{null});
+                    setTaskMode.invoke(lease.task, FULLSCREEN);
+                    Object surface = getSurface.invoke(lease.task);
+                    if (validSurface(surface)) {
+                        Object tx = transaction.newInstance();
+                        try {
+                            position.invoke(tx, surface, 0f, 0f);
+                            scale.invoke(tx, surface, 1f, 1f);
+                            crop.invoke(tx, surface, -1, -1);
+                            apply.invoke(tx);
+                        } finally {
+                            closeTransaction(tx);
+                        }
+                    }
+                }
+            } catch (ReflectiveOperationException | RuntimeException failure) {
+                Log.w(TAG, "VIEWPORT_OWNER_RELEASE_FAILED", failure);
+            }
+        }
+    }
+
+    private static void closeTransaction(Object tx) {
+        try {
+            ((AutoCloseable) tx).close();
+        } catch (Exception ignored) {
+            // An unavailable close must not escape to an Android window-management caller.
+        }
+    }
+
+    private static Class<?> type(ClassLoader loader, String name) throws ClassNotFoundException {
+        return Class.forName(name, false, loader);
+    }
+
+    private static Field field(Class<?> type, String name) throws NoSuchFieldException {
+        Field result = type.getDeclaredField(name);
+        result.setAccessible(true);
+        return result;
+    }
+
+    private static Method method(Class<?> type, String name, Class<?>... parameters) throws NoSuchMethodException {
+        for (Class<?> owner = type; owner != null; owner = owner.getSuperclass()) {
+            try {
+                Method result = owner.getDeclaredMethod(name, parameters);
+                result.setAccessible(true);
+                return result;
+            } catch (NoSuchMethodException inherited) {
+                // Continue through the WindowContainer hierarchy.
+            }
+        }
+        throw new NoSuchMethodException(type.getName() + "." + name);
+    }
+}

@@ -26,12 +26,14 @@ final class FreeformControls {
     private final LinearLayout toolbar;
     private final DragHandle handle;
     private final DragTouch dragTouch;
+    private final ResizeCorner leftCorner;
+    private final ResizeCorner rightCorner;
     private final Rect lastBounds = new Rect();
     private final Rect lastSafeBounds = new Rect();
     private boolean attached;
 
     FreeformControls(Context launcher, Runnable maximize, Runnable minimize, Runnable close,
-            DragTouch.Callbacks move) {
+            DragTouch.Callbacks move, DragTouch.Callbacks resizeLeft, DragTouch.Callbacks resizeRight) {
         DisplayManager displays = launcher.getSystemService(DisplayManager.class);
         Display display = displays == null ? null : displays.getDisplay(Display.DEFAULT_DISPLAY);
         if (display == null) {
@@ -59,6 +61,8 @@ final class FreeformControls {
         handle.setOnTouchListener(dragTouch);
         toolbar.addView(handle, new LinearLayout.LayoutParams(0, size, 1f));
         toolbar.addView(button(windowContext, Action.CLOSE, "关闭浮窗", close), size, size);
+        leftCorner = resizeLeft == null ? null : new ResizeCorner(windowContext, true, resizeLeft);
+        rightCorner = resizeRight == null ? null : new ResizeCorner(windowContext, false, resizeRight);
     }
 
     private static View button(Context context, Action action, String description, Runnable callback) {
@@ -71,6 +75,10 @@ final class FreeformControls {
 
     int height() {
         return params.height;
+    }
+
+    boolean isAttached() {
+        return attached;
     }
 
     Rect safeBounds() {
@@ -103,15 +111,38 @@ final class FreeformControls {
         }
         lastBounds.set(taskBounds);
         lastSafeBounds.set(safe);
+        if (leftCorner != null) {
+            leftCorner.show(taskBounds);
+            rightCorner.show(taskBounds);
+        }
         return newlyAttached;
+    }
+
+    ViewportWire.Chrome[] pose(Rect bounds) {
+        float scale = (float) bounds.width() / lastBounds.width();
+        int width = Math.round(params.width * scale);
+        int height = Math.round(params.height * scale);
+        int left = DragPlacement.clamp(bounds.left, lastSafeBounds.left, lastSafeBounds.right - width);
+        int top = DragPlacement.clamp(bounds.top - height, lastSafeBounds.top, lastSafeBounds.bottom - height);
+        var bar = new ViewportWire.Chrome(toolbar.getWindowToken(),
+                new Rect(left, top, left + width, top + height), scale);
+        return new ViewportWire.Chrome[]{bar, leftCorner.pose(bounds), rightCorner.pose(bounds)};
     }
 
     void cancelDrag() {
         dragTouch.cancel(handle);
+        if (leftCorner != null) {
+            leftCorner.touch.cancel(leftCorner.view);
+            rightCorner.touch.cancel(rightCorner.view);
+        }
     }
 
     void hide() {
         cancelDrag();
+        if (leftCorner != null) {
+            leftCorner.hide();
+            rightCorner.hide();
+        }
         if (attached) {
             attached = false;
             lastBounds.setEmpty();
@@ -124,6 +155,78 @@ final class FreeformControls {
     }
 
     private enum Action { MAXIMIZE, MINIMIZE, CLOSE }
+
+    private final class ResizeCorner {
+        final View view;
+        final DragTouch touch;
+        final WindowManager.LayoutParams layout;
+        final boolean left;
+        boolean shown;
+
+        ResizeCorner(Context context, boolean left, DragTouch.Callbacks move) {
+            this.left = left;
+            int size = Math.round(44 * context.getResources().getDisplayMetrics().density);
+            layout = new WindowManager.LayoutParams(size, size, params.type, params.flags, params.format);
+            layout.gravity = params.gravity;
+            layout.setFitInsetsTypes(0);
+            layout.setTitle("NativeFloating resize handle");
+            view = new View(context) {
+                private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+                @Override
+                protected void onDraw(Canvas canvas) {
+                    float unit = getWidth() / 44f;
+                    canvas.save();
+                    canvas.scale(unit, unit);
+                    if (!left) {
+                        canvas.translate(44, 0);
+                        canvas.scale(-1, 1);
+                    }
+                    paint.setColor(0xff252b38);
+                    canvas.drawRoundRect(3, 26, 18, 41, 4, 4, paint);
+                    paint.setColor(Color.WHITE);
+                    paint.setStrokeWidth(1.5f);
+                    canvas.drawLine(7, 36, 13, 30, paint);
+                    canvas.drawLine(9, 38, 15, 32, paint);
+                    canvas.restore();
+                }
+            };
+            view.setContentDescription(left ? "从左下角缩放浮窗" : "从右下角缩放浮窗");
+            touch = new DragTouch(view, move);
+            view.setOnTouchListener(touch);
+        }
+
+        ViewportWire.Chrome pose(Rect bounds) {
+            int x = left ? bounds.left : bounds.right - layout.width;
+            int y = bounds.bottom - layout.height;
+            return new ViewportWire.Chrome(view.getWindowToken(),
+                    new Rect(x, y, x + layout.width, y + layout.height), 1f);
+        }
+
+        void show(Rect bounds) {
+            Rect frame = pose(bounds).frame();
+            layout.x = frame.left;
+            layout.y = frame.top;
+            if (shown) {
+                windows.updateViewLayout(view, layout);
+            } else {
+                windows.addView(view, layout);
+                shown = true;
+            }
+        }
+
+        void hide() {
+            if (!shown) {
+                return;
+            }
+            shown = false;
+            try {
+                windows.removeViewImmediate(view);
+            } catch (IllegalArgumentException alreadyDetached) {
+                // The display may have disposed the window already.
+            }
+        }
+    }
 
     private static final class DragHandle extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
