@@ -14,6 +14,24 @@ final class OverviewSwipe {
     private float progress;
     private boolean thresholdFeedbackRequested;
 
+    static int creationTaskId(int[] runningTasks, int expandedTaskId) {
+        int candidate = -1;
+        if (runningTasks != null) {
+            for (int id : runningTasks) {
+                if (id <= 0) {
+                    return -1;
+                }
+                if (id != expandedTaskId) {
+                    if (candidate != -1) {
+                        return -1;
+                    }
+                    candidate = id;
+                }
+            }
+        }
+        return candidate;
+    }
+
     void observe(float upwardDisplacement, int axisLength) {
         if (!Float.isFinite(upwardDisplacement) || axisLength <= 0) {
             progress = 0f;

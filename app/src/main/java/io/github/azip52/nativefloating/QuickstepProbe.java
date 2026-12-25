@@ -172,7 +172,7 @@ final class QuickstepProbe {
             return -1;
         }
         int[] tasks = (int[]) targets.runningTasks.invoke(gestureState, false);
-        return tasks != null && tasks.length == 1 ? tasks[0] : -1;
+        return OverviewSwipe.creationTaskId(tasks, freeform == null ? -1 : freeform.expandedTaskId());
     }
 
     private boolean acknowledgeThreshold(Object handler) {

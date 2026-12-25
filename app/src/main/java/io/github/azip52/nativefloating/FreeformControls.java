@@ -188,6 +188,9 @@ final class FreeformControls {
         }
 
         void show(Rect frame) {
+            if (shown && layout.x == frame.left && layout.y == frame.top) {
+                return;
+            }
             layout.x = frame.left;
             layout.y = frame.top;
             if (shown) {

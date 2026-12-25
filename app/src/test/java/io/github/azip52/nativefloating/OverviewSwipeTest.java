@@ -7,6 +7,23 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 public final class OverviewSwipeTest {
+    @Test
+    public void fullScreenAppIsTheCandidateWithAnExistingFloatingTask() {
+        assertEquals(22, OverviewSwipe.creationTaskId(new int[]{22}, 11));
+        assertEquals(22, OverviewSwipe.creationTaskId(new int[]{11, 22}, 11));
+        assertEquals(22, OverviewSwipe.creationTaskId(new int[]{22, 11}, 11));
+        assertEquals(22, OverviewSwipe.creationTaskId(new int[]{22}, -1));
+    }
+
+    @Test
+    public void ambiguousOrMissingTargetsKeepTheNativeGesture() {
+        assertEquals(-1, OverviewSwipe.creationTaskId(new int[]{11}, 11));
+        assertEquals(-1, OverviewSwipe.creationTaskId(new int[]{11, 22, 33}, 11));
+        assertEquals(-1, OverviewSwipe.creationTaskId(new int[]{22, 33}, -1));
+        assertEquals(-1, OverviewSwipe.creationTaskId(new int[]{-1, 22}, 11));
+        assertEquals(-1, OverviewSwipe.creationTaskId(null, 11));
+    }
+
     private static final int AXIS_LENGTH = 2400;
 
     @Test
