@@ -1,5 +1,8 @@
 package io.github.azip52.nativefloating;
 
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.view.Display;
 import android.view.InputDevice;
 import android.view.InputEvent;
@@ -17,11 +20,15 @@ import io.github.libxposed.api.error.HookFailedError;
 /** Owns vertical navigation swipes that begin while a managed floating task has focus. */
 final class FloatingNavigation {
     private static final long MAX_SWIPE_START_MS = 400;
+    private static final long ANIMATION_TIMEOUT_MS = 2_000;
+    private static final long ANIMATION_POLL_MS = 32;
+    private final Handler main = new Handler(Looper.getMainLooper());
     private final Targets targets;
     private final FreeformTask freeform;
     private final Consumer<String> log;
     // Quickstep dispatches input on the launcher main thread.
     private Gesture gesture;
+    private long lastDownTime;
 
     private FloatingNavigation(Targets targets, FreeformTask freeform, Consumer<String> log) {
         this.targets = targets;
@@ -48,6 +55,7 @@ final class FloatingNavigation {
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
             gesture = null;
+            lastDownTime = event.getDownTime();
             float x = event.getRawX();
             float y = event.getRawY();
             Object result = chain.proceed();
@@ -68,7 +76,11 @@ final class FloatingNavigation {
             if (action == MotionEvent.ACTION_UP && !current.multitouch) {
                 var result = current.swipe.release(event.getRawX(), event.getRawY(), event.getEventTime());
                 log.accept("FLOATING_NAVIGATION_RELEASE task=" + current.request.taskId() + " action=" + result);
-                freeform.finishNavigation(current.request, result, current.showOverview);
+                if (result == FloatingSwipe.Action.DOCK) {
+                    dockAfterNativeGesture(current, SystemClock.uptimeMillis() + ANIMATION_TIMEOUT_MS);
+                } else if (result == FloatingSwipe.Action.SHRINK) {
+                    freeform.shrinkForHome(current.request);
+                }
             }
             return null;
         }
@@ -134,16 +146,43 @@ final class FloatingNavigation {
             int touchSlop = ViewConfiguration.get(request.launcher()).getScaledTouchSlop();
             var swipe = new FloatingSwipe(x, y, event.getEventTime(),
                     Math.max(touchSlop, 16 * density), 64 * density, 6 * density);
-            return new Gesture(handler, request, event.getDownTime(), swipe, () -> showOverview(commandHelper));
+            return new Gesture(handler, request, event.getDownTime(), swipe, commandHelper);
         } catch (ReflectiveOperationException | RuntimeException failure) {
             log.accept("FLOATING_NAVIGATION_DOWN_FAILED " + failure);
             return null;
         }
     }
 
-    private void showOverview(Object commandHelper) {
+    private void dockAfterNativeGesture(Gesture current, long deadline) {
+        if (current.downTime != lastDownTime) {
+            return;
+        }
         try {
-            targets.addCommand.invoke(commandHelper, targets.toggle);
+            // ACTION_CANCEL can animate back to LAST_TASK. Changing its mode mid-animation
+            // makes Quickstep relaunch that task after it has already been moved to the dock.
+            if (targets.recentsBusy(current.handler)) {
+                if (SystemClock.uptimeMillis() < deadline) {
+                    main.postDelayed(() -> dockAfterNativeGesture(current, deadline), ANIMATION_POLL_MS);
+                } else {
+                    log.accept("FLOATING_NAVIGATION_DOCK_TIMEOUT task=" + current.request.taskId());
+                }
+                return;
+            }
+            freeform.dockForOverview(current.request, () -> showOverview(current));
+        } catch (ReflectiveOperationException | RuntimeException failure) {
+            log.accept("FLOATING_NAVIGATION_DOCK_FAILED " + failure);
+        }
+    }
+
+    private void showOverview(Gesture current) {
+        if (current.downTime != lastDownTime) {
+            return;
+        }
+        try {
+            // TOGGLE on an already visible overview can launch its selected card.
+            if (targets.visibleRecents.invoke(current.commandHelper, Display.DEFAULT_DISPLAY) == null) {
+                targets.addCommand.invoke(current.commandHelper, targets.toggle);
+            }
             log.accept("FLOATING_NAVIGATION_OVERVIEW");
         } catch (ReflectiveOperationException | RuntimeException failure) {
             log.accept("FLOATING_NAVIGATION_OVERVIEW_FAILED " + failure);
@@ -155,23 +194,24 @@ final class FloatingNavigation {
         final FreeformTask.Request request;
         final long downTime;
         final FloatingSwipe swipe;
-        final Runnable showOverview;
+        final Object commandHelper;
         boolean claimed;
         boolean multitouch;
 
         Gesture(Object handler, FreeformTask.Request request, long downTime, FloatingSwipe swipe,
-                Runnable showOverview) {
+                Object commandHelper) {
             this.handler = handler;
             this.request = request;
             this.downTime = downTime;
             this.swipe = swipe;
-            this.showOverview = showOverview;
+            this.commandHelper = commandHelper;
         }
     }
 
     private record Targets(Method onInput, Method displayId, Field rotations, Field deviceStates,
             Method forDisplay, Method isFullyGestural, Method swipeRegion, Field overviewHelper,
-            Method getIfReady, Method addCommand, Object toggle) {
+            Method getIfReady, Method addCommand, Object toggle, Method visibleRecents,
+            Field animations, Method animationRunning, Field animationPending) {
         static Targets resolve(ClassLoader loader) throws ReflectiveOperationException {
             Class<?> handler = loader.loadClass("com.android.quickstep.TouchInteractionHandler");
             Class<?> repository = loader.loadClass("com.android.app.displaylib.PerDisplayRepository");
@@ -180,6 +220,7 @@ final class FloatingNavigation {
             Class<?> overview = loader.loadClass("com.android.quickstep.OverviewCommandHelper");
             Class<?> command = loader.loadClass("com.android.quickstep.OverviewCommandHelper$CommandType");
             Class<?> postUnlock = loader.loadClass("com.android.launcher3.util.PostUnlockObject");
+            Class<?> animation = loader.loadClass("com.android.quickstep.TaskAnimationManager");
             return new Targets(method(handler, "onInputEvent", InputEvent.class),
                     method(InputEvent.class, "getDisplayId"),
                     field(handler, "mRotationTouchHelperRepository"),
@@ -187,7 +228,15 @@ final class FloatingNavigation {
                     method(state, "isFullyGesturalNavMode"),
                     method(rotation, "isInSwipeUpTouchRegion", MotionEvent.class),
                     field(handler, "mOverviewCommandHelper"), method(postUnlock, "getIfReady"),
-                    method(overview, "addCommand", command), field(command, "TOGGLE").get(null));
+                    method(overview, "addCommand", command), field(command, "TOGGLE").get(null),
+                    method(overview, "getVisibleRecentsView", int.class), field(handler, "mTaskAnimationManagerRepository"),
+                    method(animation, "isRecentsAnimationRunning"), field(animation, "mRecentsAnimationStartPending"));
+        }
+
+        boolean recentsBusy(Object handler) throws ReflectiveOperationException {
+            Object animation = forDisplay.invoke(animations.get(handler), Display.DEFAULT_DISPLAY);
+            return animation == null || animationPending.getBoolean(animation)
+                    || (Boolean) animationRunning.invoke(animation);
         }
 
         boolean isNavigationDown(Object handler, MotionEvent event) throws ReflectiveOperationException {

@@ -26,7 +26,8 @@ final class FreeformControls {
     static final int CORNER_RADIUS_DP = 12;
     private static final int HANDLE_LENGTH_DP = 44;
     private static final int HANDLE_BACKGROUND_PX = 2;
-    private static final int SAFE_INSETS = WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout();
+    private static final int SAFE_INSETS = WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()
+            | WindowInsets.Type.mandatorySystemGestures();
 
     private final WindowManager windows;
     private final List<Control> items = new ArrayList<>();
@@ -66,13 +67,17 @@ final class FreeformControls {
     }
 
     Rect safeBounds() {
-        WindowMetrics metrics = windows.getMaximumWindowMetrics();
-        Rect safe = new Rect(metrics.getBounds());
-        Insets insets = metrics.getWindowInsets().getInsetsIgnoringVisibility(SAFE_INSETS);
-        safe.inset(insets.left, insets.top, insets.right, insets.bottom);
+        Rect safe = safeBounds(windows.getMaximumWindowMetrics());
         if (resizeEnabled) {
             reserveCornerSpace(safe, density);
         }
+        return safe;
+    }
+
+    static Rect safeBounds(WindowMetrics metrics) {
+        Rect safe = new Rect(metrics.getBounds());
+        Insets insets = metrics.getWindowInsets().getInsetsIgnoringVisibility(SAFE_INSETS);
+        safe.inset(insets.left, insets.top, insets.right, insets.bottom);
         return safe;
     }
 

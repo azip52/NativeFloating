@@ -5,7 +5,6 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
-import android.graphics.Insets;
 import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
 import android.os.Binder;
@@ -18,7 +17,6 @@ import android.os.SystemClock;
 import android.os.UserHandle;
 import android.view.Display;
 import android.view.Choreographer;
-import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.WindowMetrics;
 
@@ -46,7 +44,6 @@ final class FreeformTask {
     private static final long VIDEO_HANDOFF_TIMEOUT_MS = 1_200;
     private static final long VIDEO_HANDOFF_POLL_MS = 50;
     private static final long CHANGE_TIMEOUT_MS = 2_000;
-    private static final int WINDOW_INSETS = WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout();
     private static final String FEATURE_FREEFORM = "android.software.freeform_window_management";
     private static final String MANAGE_TASKS = "android.permission.MANAGE_ACTIVITY_TASKS";
     private static final ComponentName VLC_VIDEO =
@@ -123,16 +120,16 @@ final class FreeformTask {
         final Rect pending;
         final Rect submitted = new Rect();
         final Drag kind;
-        final int displayWidth;
+        final int portraitWidth;
         long expiresAt;
         boolean released;
 
-        WindowDrag(Request request, Rect origin, Rect safe, Drag kind, int displayWidth) {
+        WindowDrag(Request request, Rect origin, Rect safe, Drag kind, int portraitWidth) {
             this.request = request;
             this.origin = origin;
             this.safe = safe;
             this.kind = kind;
-            this.displayWidth = displayWidth;
+            this.portraitWidth = portraitWidth;
             pending = new Rect(origin);
         }
 
@@ -141,10 +138,8 @@ final class FreeformTask {
                 Rect logical = request.originalBounds;
                 boolean leftCorner = kind == Drag.LEFT;
                 int availableWidth = leftCorner ? origin.right - safe.left : safe.right - origin.left;
-                int maximum = Math.min(Math.round(displayWidth * 0.84f), Math.min(availableWidth,
-                        (int) ((long) (safe.bottom - origin.top) * logical.width() / logical.height())));
-                int width = DragPlacement.scaledWidth(origin.width(), logical.width(), logical.height(),
-                        leftCorner ? -dx : dx, dy, Math.round(displayWidth * 0.28f), maximum);
+                int width = DragPlacement.resizeFromCorner(origin.width(), logical.width(), logical.height(),
+                        leftCorner ? -dx : dx, dy, portraitWidth, availableWidth, safe.bottom - origin.top);
                 int height = Math.round((float) width * logical.height() / logical.width());
                 int left = leftCorner ? origin.right - width : origin.left;
                 pending.set(left, origin.top, left + width, origin.top + height);
@@ -341,21 +336,20 @@ final class FreeformTask {
                 && request.viewport.active && managed.controls.isAttached();
     }
 
-    void finishNavigation(Request request, FloatingSwipe.Action action, Runnable showOverview) {
-        if (action == FloatingSwipe.Action.DOCK) {
-            if (leaveWindow(request, Action.MINIMIZE, () -> {
-                if (screenAllowsControls(request.launcher)) {
-                    showOverview.run();
-                }
-            })) {
-                log.accept("FREEFORM_NAVIGATION_RECENTS task=" + request.taskId);
-                main.post(refreshControls);
+    void dockForOverview(Request request, Runnable showOverview) {
+        if (leaveWindow(request, Action.MINIMIZE, () -> {
+            if (screenAllowsControls(request.launcher)) {
+                showOverview.run();
             }
-        } else if (action == FloatingSwipe.Action.SHRINK) {
-            if (canRouteNavigation(request)) {
-                cancelMove();
-                shrinkForHome(request, SystemClock.uptimeMillis() + NAVIGATION_TIMEOUT_MS);
-            }
+        })) {
+            log.accept("FREEFORM_NAVIGATION_RECENTS task=" + request.taskId);
+        }
+    }
+
+    void shrinkForHome(Request request) {
+        if (canRouteNavigation(request)) {
+            cancelMove();
+            shrinkForHome(request, SystemClock.uptimeMillis() + NAVIGATION_TIMEOUT_MS);
         }
     }
 
@@ -376,7 +370,8 @@ final class FreeformTask {
                 return;
             }
             Rect logical = request.originalBounds;
-            int width = DragPlacement.fittingWidth(Math.round(display.width() * 0.28f),
+            int portraitWidth = DragPlacement.portraitWidth(display.width(), display.height());
+            int width = DragPlacement.fittingWidth(Math.round(portraitWidth * 0.28f),
                     logical.width(), logical.height(), safe.width(), safe.height());
             int height = Math.round((float) width * logical.height() / logical.width());
             Rect bounds = new Rect(safe.right - width, safe.top, safe.right, safe.top + height);
@@ -436,7 +431,8 @@ final class FreeformTask {
             }
             Rect display = new Rect();
             safeBounds(request.launcher, display);
-            windowDrag = new WindowDrag(request, bounds, safe, kind, display.width());
+            windowDrag = new WindowDrag(request, bounds, safe, kind,
+                    DragPlacement.portraitWidth(display.width(), display.height()));
             return true;
         } catch (ReflectiveOperationException | RuntimeException failure) {
             log.accept("FREEFORM_MOVE_FAILED task=" + request.taskId + " " + describe(failure));
@@ -752,8 +748,13 @@ final class FreeformTask {
         while (iterator.hasNext()) {
             Request request = iterator.next().request;
             Object task = platform.find(tasks, request.taskId);
-            if (!sameTask(task, request) || !platform.isRunning.getBoolean(task)
-                    || platform.mode(task) != FULLSCREEN) {
+            boolean fullscreen = sameTask(task, request) && platform.isRunning.getBoolean(task)
+                    && platform.mode(task) == FULLSCREEN;
+            boolean foreground = fullscreen && platform.isFocused.getBoolean(task) && platform.isVisible.getBoolean(task);
+            if (!fullscreen || foreground) {
+                if (foreground) {
+                    log.accept("FREEFORM_DOCK_FOREGROUNDED task=" + request.taskId);
+                }
                 stopViewport(request);
                 iterator.remove();
             }
@@ -874,11 +875,13 @@ final class FreeformTask {
         boolean oldValid = source != null && sameTask(oldTask, source.request);
         boolean targetValid = target != null && sameTask(newTask, target.request);
         boolean oldFullscreen = oldValid && platform.mode(oldTask) == FULLSCREEN;
+        boolean docking = pending.action == Action.MINIMIZE || target != null;
+        boolean sourceSettled = oldFullscreen && (!docking || !platform.isFocused.getBoolean(oldTask));
         boolean targetFreeform = targetValid && platform.mode(newTask) == FREEFORM;
-        if ((source == null || !oldValid || oldFullscreen) && (target == null || targetFreeform)) {
+        if ((!oldValid || sourceSettled) && (target == null || targetFreeform)) {
             change = null;
             releaseControls();
-            if (oldFullscreen && (pending.action == Action.MINIMIZE || target != null)) {
+            if (oldFullscreen && docking) {
                 docked.put(source.request.taskId, source);
                 if (target != null) {
                     log.accept("FREEFORM_MINIMIZED task=" + source.request.taskId + " next=" + target.request.taskId);
@@ -1101,7 +1104,7 @@ final class FreeformTask {
         if (safe.isEmpty()) {
             return new Rect();
         }
-        int preferredWidth = Math.round(display.width() * 0.56f);
+        int preferredWidth = Math.round(DragPlacement.portraitWidth(display.width(), display.height()) * 0.56f);
         int width = DragPlacement.fittingWidth(preferredWidth,
                 request.originalBounds.width(), request.originalBounds.height(), safe.width(), safe.height());
         int height = Math.round((float) width * request.originalBounds.height() / request.originalBounds.width());
@@ -1145,10 +1148,7 @@ final class FreeformTask {
                 WindowManager.LayoutParams.TYPE_APPLICATION, null);
         WindowMetrics metrics = windowContext.getSystemService(WindowManager.class).getMaximumWindowMetrics();
         displayBounds.set(metrics.getBounds());
-        Rect safe = new Rect(displayBounds);
-        Insets insets = metrics.getWindowInsets().getInsetsIgnoringVisibility(WINDOW_INSETS);
-        safe.inset(insets.left, insets.top, insets.right, insets.bottom);
-        return safe;
+        return FreeformControls.safeBounds(metrics);
     }
 
     private static String describe(Throwable failure) {

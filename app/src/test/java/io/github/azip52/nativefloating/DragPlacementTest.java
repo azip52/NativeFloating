@@ -7,6 +7,33 @@ import static org.junit.Assert.assertTrue;
 
 public final class DragPlacementTest {
     @Test
+    public void portraitTaskCanShrinkAndGrowOnALandscapeDisplay() {
+        int portraitWidth = DragPlacement.portraitWidth(2560, 1440);
+        assertEquals(DragPlacement.portraitWidth(1440, 2560), portraitWidth);
+        assertEquals(1440, portraitWidth);
+        int maximum = DragPlacement.fittingWidth(1210, 1200, 2600, 1800, 1250);
+        int smaller = DragPlacement.resizeFromCorner(maximum, 1200, 2600, -80, -170,
+                portraitWidth, 1800, 1250);
+        assertTrue(smaller < maximum);
+        assertEquals(maximum, DragPlacement.resizeFromCorner(smaller, 1200, 2600, 250, 550,
+                portraitWidth, 1800, 1250));
+        assertEquals(403, DragPlacement.resizeFromCorner(maximum, 1200, 2600, -900, -1900,
+                portraitWidth, 1800, 1250));
+    }
+
+    @Test
+    public void bottomCornerHitboxEndsBeforeTheMandatoryGestureStrip() {
+        float density = 2.5f;
+        int navigationTop = 1060;
+        int bottom = navigationTop - DragPlacement.cornerOverhang(density);
+        for (boolean left : new boolean[]{true, false}) {
+            var corner = DragPlacement.cornerTarget(left, 800, bottom, density);
+            assertEquals(navigationTop, corner.y() + DragPlacement.cornerSize(density));
+            assertTrue(corner.y() < bottom);
+        }
+    }
+
+    @Test
     public void clampKeepsTheLeadingEdgeReachableForAnOversizedWindow() {
         assertEquals(20, DragPlacement.clamp(100, 20, 10));
     }

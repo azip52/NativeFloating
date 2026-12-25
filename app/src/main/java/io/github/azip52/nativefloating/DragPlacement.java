@@ -24,6 +24,18 @@ final class DragPlacement {
 
     private DragPlacement() {}
 
+    static int portraitWidth(int displayWidth, int displayHeight) {
+        return Math.min(displayWidth, displayHeight);
+    }
+
+    static int resizeFromCorner(int startWidth, int logicalWidth, int logicalHeight, int outward, int down,
+            int portraitWidth, int availableWidth, int availableHeight) {
+        int maximum = fittingWidth(Math.round(portraitWidth * 0.84f), logicalWidth, logicalHeight,
+                availableWidth, availableHeight);
+        return scaledWidth(startWidth, logicalWidth, logicalHeight, outward, down,
+                Math.round(portraitWidth * 0.28f), maximum);
+    }
+
     static int clamp(int desired, int minimum, int maximum) {
         return Math.max(minimum, Math.min(desired, maximum));
     }
