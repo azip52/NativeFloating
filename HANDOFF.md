@@ -1,0 +1,99 @@
+# NativeFloating 开发交接
+
+**接手后的第一件事是验收 `0.2-dev.3` 的底角缩放。** Pixel 11 Pro XL 上已查到 `versionCode=19`、`versionName=0.2-dev.3`。GitHub Actions 的单元测试和 APK 构建通过。交接时尚未收到用户对这版修复的真机复测结果。先确认用户已启用新版并重启，再按下文回归，尤其要验证 Android 改写任务尺寸后的恢复路径。[代码基线](https://github.com/azip52/NativeFloating/commit/308111a58696b5d8444fd00a96169e8797f6cc65) · [Actions #21](https://github.com/azip52/NativeFloating/actions/runs/51740394010)
+
+## 版本与证据
+
+| 版本 | 已知结果 | 解释结果时的边界 |
+| --- | --- | --- |
+| `0.1` | 用户确认常规应用布局、等比缩放、VLC 横屏播放与 YouTube 通过阶段测试。 | 基线为 [`16c579c`](https://github.com/azip52/NativeFloating/commit/16c579cebfbd8f6a9822e1ec596c6273efcf35e6)。本地有 `0.1` 标签，交接时远端未列出 `0.1` 或 `v0.1` 标签，可按提交取回。 |
+| `0.2-dev.1` | 开始按浮窗焦点路由 Home 和最近任务。用户报告上滑频繁打开 Google 搜索。 | 日志中的实际入口是「圈定即搜」。仅看模块的手势结束日志会漏掉被 Quickstep 提前取消的手势。 |
+| `0.2-dev.2` | 将接管移到原始触摸流。按用户意愿在这台测试机关闭「圈定即搜」后，真机自动触摸验证了创建浮窗、Home 缩小、停顿后收起并打开最近任务。 | 这是特定设备和设置下的结果。仍需覆盖真实手势节奏。关闭圈定即搜是设备偏好，模块没有替用户改系统开关。[构建记录](https://github.com/azip52/NativeFloating/actions/runs/51708954456) |
+| `0.2-dev.3` | 扩大底角热区，增加逻辑尺寸恢复和退出清理。单测覆盖上次漏接的真实坐标以及屏幕边界。 | 输入命中测试没有执行 Android Shell 转场。逻辑尺寸恢复、VLC 播放中缩放和异常退出清理都还需要真机验证。 |
+
+后续开发沿用 `0.2-dev.*`。若基线未再更新，下一个测试版可用 `0.2-dev.4`、`versionCode=20`。[版本配置](https://github.com/azip52/NativeFloating/blob/308111a58696b5d8444fd00a96169e8797f6cc65/app/build.gradle.kts)
+
+## 用户已确定的交互
+
+- **创建**只有一个入口。从前台应用底部开始一次连续上滑，经过概览时手指保持按下，滑到距屏幕顶部约三分之一。实现阈值是导航轴长度的三分之二。首次越线立即请求一次 30 ms 系统强度震动，同一手势只反馈一次。松手时再次核对距离、系统结束目标和任务身份，回拖可取消创建。
+- **窗口**保留原应用任务、逻辑宽高、密度及内容方向。左右底角等比缩放，固定对侧上角。最小、默认、最大宽度目标约为屏宽的 28%、56%、84%，受安全区域约束。横屏视频进入竖屏桌面后仍保留横向内容比例。
+- **控件**位于圆角窗口内，按钮是固定尺寸的浅灰圆底、深灰图标并带阴影。顶部横条用于移动，按后续反馈加长并增加 2 px 深灰衬边。底角白色弧线指示缩放。最大化将原任务还给前台，最小化收成侧边图标，关闭将任务退到后台并移除其浮窗入口。后台进程生命周期由 Android 管理。
+- **多应用**最多管理三个不同应用，同时最多展开一个。收起当前应用后可以从其他应用创建浮窗。点击侧边图标时，当前浮窗收起，目标恢复原有位置与大小。图标支持沿边上下拖动和跨屏换边。窗口和图标在普通应用之上，锁屏和系统确认界面优先。
+- **导航**以手势按下时的原生任务焦点落实“最后一次触摸”。主屏有焦点时沿用系统行为。浮窗有焦点时，返回交给原生返回栈，Home 将浮窗缩到右上角最小可见尺寸，最近任务则先收成图标，再打开主屏概览。最小可见浮窗仍显示应用内容。侧边图标只用于还原。[完整规格](https://github.com/azip52/NativeFloating/blob/308111a58696b5d8444fd00a96169e8797f6cc65/README.md)
+
+## 设计取舍与代码入口
+
+核心约束是**任务的逻辑尺寸与屏幕上的可见尺寸要分开**。例如，应用可以按 1080 × 2404 排版，而只占据 479 × 1066 的显示区域。主路径使用原生 freeform 承载已有任务，捕获进入前的视口配置，再给任务表面施加缩放和平移。这样既能保留页面与返回栈，也能让横屏播放器继续使用横屏布局。用小窗可见尺寸逐帧调用任务 `setBounds` 会重新触发布局，是早期出现内容拥挤和播放器画面异常的重要区别。
+
+| 需要改什么 | 从哪里读起 |
+| --- | --- |
+| 模块加载、系统版本、作用域 | [NativeFloatingModule.java](https://github.com/azip52/NativeFloating/blob/308111a58696b5d8444fd00a96169e8797f6cc65/app/src/main/java/io/github/azip52/nativefloating/NativeFloatingModule.java) 校验 API 37 和 Pixel Launcher 进程，分别在 Launcher 和 `system_server` 安装钩子。 |
+| 从全屏创建浮窗、触觉反馈 | [QuickstepProbe.java](https://github.com/azip52/NativeFloating/blob/308111a58696b5d8444fd00a96169e8797f6cc65/app/src/main/java/io/github/azip52/nativefloating/QuickstepProbe.java) 与 [OverviewSwipe.java](https://github.com/azip52/NativeFloating/blob/308111a58696b5d8444fd00a96169e8797f6cc65/app/src/main/java/io/github/azip52/nativefloating/OverviewSwipe.java) 采样连续位移，在 Home 转场完成后交接原任务。 |
+| 已展开浮窗的导航 | [FloatingNavigation.java](https://github.com/azip52/NativeFloating/blob/308111a58696b5d8444fd00a96169e8797f6cc65/app/src/main/java/io/github/azip52/nativefloating/FloatingNavigation.java) 在 Quickstep 导航区域内跟踪单指输入。[FloatingSwipe.java](https://github.com/azip52/NativeFloating/blob/308111a58696b5d8444fd00a96169e8797f6cc65/app/src/main/java/io/github/azip52/nativefloating/FloatingSwipe.java) 区分快速松手与上滑后约 140 ms 的停顿。这是另一条路径，调整它不会改变创建阈值。 |
+| 任务状态、图标交换、拖动恢复 | [FreeformTask.java](https://github.com/azip52/NativeFloating/blob/308111a58696b5d8444fd00a96169e8797f6cc65/app/src/main/java/io/github/azip52/nativefloating/FreeformTask.java) 中 `managed` 表示当前展开任务，`docked` 保存已收起任务，`change` 跟踪尚待系统确认的切换。重点看 `setFreeform`、`presentMove`、`refreshExpanded` 和 `settleChange`。任务身份同时核对 token，任务 ID 用于定位日志。 |
+| 固定逻辑视口、同步合成 | [ViewportWire.java](https://github.com/azip52/NativeFloating/blob/308111a58696b5d8444fd00a96169e8797f6cc65/app/src/main/java/io/github/azip52/nativefloating/ViewportWire.java) 传递捕获、启动、呈现和停止请求。[ViewportServer.java](https://github.com/azip52/NativeFloating/blob/308111a58696b5d8444fd00a96169e8797f6cc65/app/src/main/java/io/github/azip52/nativefloating/ViewportServer.java) 在受管任务上把任务与控件的位置写入同一事务。[ViewportLayout.java](https://github.com/azip52/NativeFloating/blob/308111a58696b5d8444fd00a96169e8797f6cc65/app/src/main/java/io/github/azip52/nativefloating/ViewportLayout.java) 处理交给客户端的布局配置、窗口坐标和 insets。 |
+| 控件热区与拖动几何 | [FreeformControls.java](https://github.com/azip52/NativeFloating/blob/308111a58696b5d8444fd00a96169e8797f6cc65/app/src/main/java/io/github/azip52/nativefloating/FreeformControls.java) 负责固定大小的控件窗口与绘制，[DragPlacement.java](https://github.com/azip52/NativeFloating/blob/308111a58696b5d8444fd00a96169e8797f6cc65/app/src/main/java/io/github/azip52/nativefloating/DragPlacement.java) 计算角标、尺寸与边界，[FreeformDock.java](https://github.com/azip52/NativeFloating/blob/308111a58696b5d8444fd00a96169e8797f6cc65/app/src/main/java/io/github/azip52/nativefloating/FreeformDock.java) 管理侧边图标。 |
+
+`VIEWPORT_ATTACHED` 表示固定视口已接入。若看到 `VIEWPORT_NATIVE_PATH` 或 `VIEWPORT_NATIVE_FALLBACK`，当前走的是原生边界降级路径，排查布局或判定等比缩放前要先区分这两种状态。
+
+## 过往故障与修复依据
+
+1. **创建手势难触发、震动太晚。** 用户明确要求单段长上滑。最终按整段导航轴位移判断，在手指越线时反馈，松手再决定是否创建。诊断要同时看 `QUICKSTEP_THRESHOLD`、`QUICKSTEP_CANDIDATE` 和 `FREEFORM_ENTERED`，三者分别是越线、准入候选、实际进入。[连续阈值提交](https://github.com/azip52/NativeFloating/commit/263d02f)
+2. **置顶失效，或拖动时按钮先走、画面跟在后面。** 早期出现切换前台应用后浮窗消失，以及只移动控件栏的情况。后来将置顶落实到任务，主路径按帧对任务和控件一起提交位置。用户已确认拖动同步改善。继续优化性能时要保留这一同步关系。[任务置顶](https://github.com/azip52/NativeFloating/commit/72ef45e) · [同步合成](https://github.com/azip52/NativeFloating/commit/724b10e)
+3. **横屏 VLC 黑屏、锁屏解锁后恢复，或播放中缩放时画面突然放大。** 用户的复现顺序是播放 → 旋转至横屏 → 在 VLC 内锁定方向 → 长上滑。保留进入前的视口，并对 VLC 横屏播放页设置有上限的交接等待。随后补上原生表面更新、转场完成时重新应用合成变换。用户最终确认 VLC 和 YouTube 正常。视频交接日志为 `VIEWPORT_VIDEO_HANDOFF_*`。[固定原布局](https://github.com/azip52/NativeFloating/commit/49ba954) · [VLC 交接](https://github.com/azip52/NativeFloating/commit/7a1b1df) · [转场补偿](https://github.com/azip52/NativeFloating/commit/9836c61)
+4. **上滑误触「圈定即搜」。** 在若干失败样本中，Quickstep 先取消最近任务动画，约 450 ms 后导航条长按识别器激活。等待 `calculateEndTarget` 再接管会错过这些输入流。`dev.2` 在确认浮窗有焦点且手指明确上滑时提前接管，向原识别器发送取消事件。定位时同时检查模块的 `FLOATING_NAVIGATION_CLAIM/RELEASE` 和 Launcher 手势历史中的 `NavHandleLongPressInputConsumer`。[修复提交](https://github.com/azip52/NativeFloating/commit/1a34a5c)
+5. **底角缩放后应用铺满屏幕，按钮仍留在原位。** 见下一节。这次故障有系统输入和任务尺寸证据，与 VLC 视频表面黑屏应分开排查。
+
+## 当前故障样本与 dev.3 的处理
+
+`dev.2` 的设置应用任务曾以 `task=260` 复现。以下 ID 和坐标仅属于该次复现，新的测试应从日志读取实际值。
+
+| 时刻或证据 | 观察 |
+| --- | --- |
+| 10:35:27.521 | 模块记录 `FREEFORM_SCALED`，可见框为 `[215,551][694,1617]`，原逻辑尺寸为 `1080 × 2404`。 |
+| 10:35:28.215 | Shell 的 `onDragPositioningStart` 记录按下点约 `(697.9, 1628.6)`。对照输入分发器的右下角热区 `[631,1554][704,1627]`，手指落在下缘外约 1.6 px。 |
+| 10:35:28.513 | Shell 记录 `onResizeEnd: boundsChanged=true`。任务边界由 `[0,161][1080,2565]` 改为 `[0,161][1080,2404]`，逻辑高度从 2404 变为 2243，窗口模式仍为 `FREEFORM`。 |
+
+旧版恢复条件要求逻辑尺寸仍然吻合，而 Launcher 看到控件已挂载就提前返回。两者叠加解释了为什么系统改写尺寸之后，画面和控件会持续分离。查看命中位置时使用 `dumpsys input` 的最终 `touchableRegion`，单看 WindowManager 的原始布局坐标容易误判。
+
+`dev.3` 为原 30 dp 角标向外增加 18 dp 透明触摸空间，按约 48 dp 见方布局，并为外沿预留屏幕安全边距。刷新时发现同一受管任务的实际宽高偏离捕获值，会记录 `VIEWPORT_SIZE_DRIFT`，等待 Shell 转场释放表面，恢复逻辑尺寸，再用最后成功的可见框呈现任务和控件。成功会记录 `VIEWPORT_RECOVERED`。持续约两秒仍失败时，模块撤下控件，请求聚焦任务恢复前台全屏，失焦任务退到后台。退出日志为 `VIEWPORT_RECOVERY_EXIT`，交回系统时还可能出现 `VIEWPORT_RECOVERY_RELEASED`。Launcher 进程退出时，清理已受管任务也不再要求尺寸吻合。[实现与差异](https://github.com/azip52/NativeFloating/commit/308111a58696b5d8444fd00a96169e8797f6cc65)
+
+## 下一轮真机验收
+
+先请用户确认已在 LSPosed 中启用新版、勾选 Pixel Launcher 和系统框架并重启。当前安装回执只能证明 APK 版本。建议从普通设置页面开始，记录手势发生时间，再测试视频。
+
+| 优先级 | 操作 | 通过依据 |
+| --- | --- | --- |
+| 1 | 设置进入浮窗 → 收起 → 还原 → 移至中央。从左右白弧稍靠外的位置分别连续放大、缩小。 | `FREEFORM_SCALED` 对应当前任务，逻辑宽高稳定。画面、按钮、角标与真实点击位置一起移动。对照新布局取触点，旧绝对坐标只用于相同几何条件。 |
+| 2 | 在该测试任务上验证一次**确实发生**的原生尺寸改写，记录改写前后任务模式、逻辑框和可见框。 | 出现 `VIEWPORT_SIZE_DRIFT` 后应有同一任务的 `VIEWPORT_RECOVERED`，且画面、点击位置均恢复。如果整轮只有 `FREEFORM_SCALED`，只能确认角标接管成功，恢复分支仍待测。若进入退出分支，要检查旧控件是否消失。 |
+| 3 | VLC 播放并锁定横屏方向 → 进入竖屏桌面上的浮窗 → 边播放边拖动、缩放 → 收起再还原。再用 YouTube 复查。 | 视频正常、比例正确，任务不越界。按钮与视频同步，点按落在可见控件。 |
+| 4 | 交替触摸主屏与浮窗，分别测试返回、Home、最近任务。再试三应用交换、图标跨边拖动、最大化和关闭。 | 主屏走系统行为。浮窗 Home 缩为右上小窗，最近任务收为图标并打开原生概览。任一时刻最多展开一个，收起/关闭后没有遗留控件。 |
+
+## 开发与诊断流程
+
+- 构建统一由 GitHub Actions 完成。工作流使用 Java 17，运行 `:app:testDebugUnitTest` 和 `:app:assembleDebug`，产物名为 `NativeFloating-debug`。`compileSdk`、`minSdk`、`targetSdk` 当前均为 36。钩子目前只在 Android 17 / API 37 的目标环境安装。[CI 配置](https://github.com/azip52/NativeFloating/blob/308111a58696b5d8444fd00a96169e8797f6cc65/.github/workflows/android.yml) · [回归测试目录](https://github.com/azip52/NativeFloating/tree/308111a58696b5d8444fd00a96169e8797f6cc65/app/src/test/java/io/github/azip52/nativefloating)
+- Windows 本机可用 PowerShell 7，本次开发用过本地 `127.0.0.1:7890` 代理访问 GitHub。部署前核对目标提交、Actions 运行、APK 的包名和版本。按当前测试流程先尝试标准覆盖安装。遇到调试证书变化，此测试设备此前采用只卸载并清装 NativeFloating 的方式，会清除模块数据。清装授权限于该测试环境。用户负责启用模块及重启。若当次只要求推送 APK 到 Download，就仅执行推送。
+- 模块包名为 `io.github.azip52.nativefloating`，作用域为 `system` 和 `com.google.android.apps.nexuslauncher`。查看启动日志中的 `VIEWPORT_SERVER_READY`、`QUICKSTEP_READY`、`FLOATING_NAVIGATION_READY`。若日志缓冲已滚动，先开实时日志，再做一次有时间标记的复现。[作用域](https://github.com/azip52/NativeFloating/blob/308111a58696b5d8444fd00a96169e8797f6cc65/app/src/main/resources/META-INF/xposed/scope.list)
+
+以下为 PowerShell 只读诊断命令。在已确认的测试机上运行。连接多台时给每条 adb 命令加 `-s <测试机序列号>`。
+
+```powershell
+$adb = Join-Path $env:LOCALAPPDATA 'Android/Sdk/platform-tools/adb.exe'
+& $adb devices -l
+& $adb shell dumpsys package io.github.azip52.nativefloating | Select-String 'versionName=|versionCode='
+& $adb logcat -v time -s NativeFloating ShellDesktopMode ShellWindowDecoration
+```
+
+实时日志用 Ctrl+C 结束。发生画面与边框错位时，先保留现场，再按相同任务 ID 对照这三个视角。
+
+```powershell
+& $adb shell dumpsys activity activities | Select-String 'topResumedActivity|mode=freeform'
+& $adb shell dumpsys input | Select-String 'NativeFloating controls|DragResizeInputListener'
+& $adb shell dumpsys activity service com.google.android.apps.nexuslauncher/com.android.quickstep.TouchInteractionService
+```
+
+## 参考实现与后续优化
+
+- **NativeComplements** 的手势交接、固定逻辑视口和控件可触摸区域最接近本项目。尤其值得参考的是可见手柄与命中区分别计算，以及只在受管任务上应用转场处理。当前先保留 NativeFloating 已验证的同步合成路径，若仍有漏接，再用输入证据决定是否需要调整控件组织方式。[WindowControls.java](https://github.com/AIXINJUELUOAI/NativeComplements/blob/f2c354c47d904bf51521fcf08506db75d26f219e/app/src/main/java/dev/local/sunwindowdemo/features/floatingwindow/legacy/WindowControls.java) · [浮窗设计说明](https://github.com/AIXINJUELUOAI/NativeComplements/blob/f2c354c47d904bf51521fcf08506db75d26f219e/docs/adaptation/floating-window.md)
+- **VirtualStage** 使用虚拟显示与浮动预览容器。其按下时保存原始框、固定对角并独立测试几何运算的做法适合参考。NativeFloating 已有相应几何测试，本阶段最值得补的是系统转场与实际输入分发的集成验证。[FloatingPreviewService.kt](https://github.com/Linoleic/VirtualStage/blob/4ff6b699b715fc9dd973a065464247a251fea83c/app/src/main/java/com/virtualstage/service/FloatingPreviewService.kt) · [FloatingPreviewMath.kt](https://github.com/Linoleic/VirtualStage/blob/4ff6b699b715fc9dd973a065464247a251fea83c/app/src/main/java/com/virtualstage/service/FloatingPreviewMath.kt)
+- 项目采用 GPL-3.0-only。现有 README 记录了两个上游的来源、参考范围和许可证。后续引入上游代码时一并维护来源与适用声明。[项目许可证](https://github.com/azip52/NativeFloating/blob/308111a58696b5d8444fd00a96169e8797f6cc65/LICENSE) · [README 参考代码](https://github.com/azip52/NativeFloating/blob/308111a58696b5d8444fd00a96169e8797f6cc65/README.md#参考代码)

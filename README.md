@@ -1,5 +1,7 @@
 # NativeFloating
 
+继续开发请先阅读[开发交接](HANDOFF.md)，其中记录了版本验收状态、关键故障和下一轮真机测试步骤。
+
 NativeFloating 是一个面向类原生 Android 的浮窗模块。用户从前台应用连续上滑，将当前任务切换到浮窗。浮窗支持移动、等比缩放、最小化到侧边、恢复全屏和退到后台。
 
 项目处于早期开发。首版以 Pixel 11 Pro XL 上的 Android 17（API 37）、手势导航和 Root + LSPosed 为开发及验收目标。
