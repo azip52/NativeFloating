@@ -60,6 +60,7 @@ final class ViewportServer {
     private final Method position;
     private final Method scale;
     private final Method crop;
+    private final Method cornerRadius;
     private final Method apply;
     private final Method setTaskBounds;
     private final Method setTaskMode;
@@ -124,6 +125,7 @@ final class ViewportServer {
         position = method(tx, "setPosition", surface, float.class, float.class);
         scale = method(tx, "setScale", surface, float.class, float.class);
         crop = method(tx, "setWindowCrop", surface, int.class, int.class);
+        cornerRadius = method(tx, "setCornerRadius", surface, float.class);
         apply = method(tx, "apply");
         setTaskBounds = method(taskType, "setBounds", Rect.class);
         setTaskMode = method(taskType, "setWindowingMode", int.class);
@@ -185,14 +187,13 @@ final class ViewportServer {
             Rect visual = data.readTypedObject(Rect.CREATOR);
             IBinder owner = data.readStrongBinder();
             int count = data.readInt();
-            if (token == null || owner == null || count < 0 || count > 3
+            if (token == null || owner == null || count < 0 || count > ViewportWire.MAX_CONTROLS
                     || (command != ViewportWire.PRESENT && count != 0)) {
                 return false;
             }
             var chrome = new ViewportWire.Chrome[count];
             for (int i = 0; i < count; i++) {
-                chrome[i] = new ViewportWire.Chrome(data.readStrongBinder(),
-                        data.readTypedObject(Rect.CREATOR), data.readFloat());
+                chrome[i] = new ViewportWire.Chrome(data.readStrongBinder(), data.readTypedObject(Rect.CREATOR));
             }
             data.enforceNoDataAvail();
             Object lock = lockField.get(atm);
@@ -208,6 +209,7 @@ final class ViewportServer {
                     case ViewportWire.CAPTURE -> result(captured != null);
                     case ViewportWire.START -> result(start(token, owner, visual));
                     case ViewportWire.PRESENT -> present(token, owner, visual, windowManager.get(atm), uid, chrome);
+                    case ViewportWire.ENTRY_READY -> entryReady(token, owner);
                     case ViewportWire.STOP -> result(stop(token, owner));
                     default -> ViewportWire.REJECTED;
                 };
@@ -280,6 +282,19 @@ final class ViewportServer {
         return true;
     }
 
+    private int entryReady(IBinder token, IBinder owner) throws ReflectiveOperationException {
+        Lease lease = leases.get(token);
+        if (lease == null || !lease.owner.equals(owner) || (Integer) getMode.invoke(lease.task) != FULLSCREEN) {
+            return ViewportWire.REJECTED;
+        }
+        return !playingTransition(lease.task) && clientLayout.hasStopped(lease.task)
+                ? ViewportWire.APPLIED : ViewportWire.BUSY;
+    }
+
+    private boolean playingTransition(Object task) throws ReflectiveOperationException {
+        return (Boolean) inPlayingTransition.invoke(transitionController.get(task), task);
+    }
+
     private int present(IBinder token, IBinder owner, Rect visual, Object wm, int uid,
             ViewportWire.Chrome[] chrome) throws ReflectiveOperationException {
         Lease lease = leases.get(token);
@@ -287,7 +302,7 @@ final class ViewportServer {
                 || !validPose(lease.task, lease.logical(), visual)) {
             return ViewportWire.REJECTED;
         }
-        if ((Boolean) inPlayingTransition.invoke(transitionController.get(lease.task), lease.task)) {
+        if (playingTransition(lease.task)) {
             return ViewportWire.BUSY;
         }
         if (!usable(lease)) {
@@ -305,7 +320,7 @@ final class ViewportServer {
         }
         Object tx = transaction.newInstance();
         try {
-            setPresentation(tx, taskSurface, lease.task, lease.logical(), visual);
+            setPresentation(tx, taskSurface, lease, visual);
             for (ViewportWire.Chrome item : chrome) {
                 if (!positionChrome(tx, wm, uid, item)) {
                     return ViewportWire.BUSY;
@@ -321,8 +336,7 @@ final class ViewportServer {
 
     private boolean positionChrome(Object tx, Object wm, int uid, ViewportWire.Chrome item)
             throws ReflectiveOperationException {
-        if (item.window() == null || item.frame() == null || item.frame().isEmpty()
-                || !Float.isFinite(item.scale()) || item.scale() < 0.2f || item.scale() > 3f) {
+        if (item.window() == null || item.frame() == null || item.frame().isEmpty()) {
             return false;
         }
         Object window = ((Map<?, ?>) windowMap.get(wm)).get(item.window());
@@ -332,8 +346,7 @@ final class ViewportServer {
         }
         var attrs = (WindowManager.LayoutParams) windowAttrs.get(window);
         if (attrs.type != WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-                || !(attrs.getTitle().equals("NativeFloating controls")
-                || attrs.getTitle().equals("NativeFloating resize handle"))) {
+                || !FreeformControls.WINDOW_TITLE.contentEquals(attrs.getTitle())) {
             return false;
         }
         Object surface = getSurface.invoke(window);
@@ -343,7 +356,6 @@ final class ViewportServer {
         Point parentPosition = new Point();
         windowPosition.invoke(window, item.frame().left, item.frame().top, parentPosition);
         position.invoke(tx, surface, (float) parentPosition.x, (float) parentPosition.y);
-        scale.invoke(tx, surface, item.scale(), item.scale());
         return true;
     }
 
@@ -371,13 +383,17 @@ final class ViewportServer {
         return surface != null && (Boolean) isValid.invoke(surface);
     }
 
-    private void setPresentation(Object tx, Object surface, Object task, Rect logical, Rect visual)
+    private void setPresentation(Object tx, Object surface, Lease lease, Rect visual)
             throws ReflectiveOperationException {
-        Rect parent = (Rect) getBounds.invoke(getParent.invoke(task));
+        Rect logical = lease.logical();
+        Rect parent = (Rect) getBounds.invoke(getParent.invoke(lease.task));
         float factor = (float) visual.width() / logical.width();
         position.invoke(tx, surface, (float) (visual.left - parent.left), (float) (visual.top - parent.top));
         scale.invoke(tx, surface, factor, factor);
         crop.invoke(tx, surface, logical.width(), logical.height());
+        float density = lease.snapshot.configuration().densityDpi / 160f;
+        float radius = FreeformControls.CORNER_RADIUS_DP * density / factor;
+        cornerRadius.invoke(tx, surface, Math.min(radius, Math.min(logical.width(), logical.height()) / 2f));
     }
 
     private void onTransitionReset(Object tx, Object task, Object surface) {
@@ -389,7 +405,7 @@ final class ViewportServer {
             for (Lease lease : leases.values()) {
                 if (lease.task == task && usable(lease) && validSurface(surface)
                         && validPose(task, lease.logical(), lease.visual)) {
-                    setPresentation(tx, surface, task, lease.logical(), lease.visual);
+                    setPresentation(tx, surface, lease, lease.visual);
                     return;
                 }
             }
@@ -462,6 +478,7 @@ final class ViewportServer {
                             position.invoke(tx, surface, 0f, 0f);
                             scale.invoke(tx, surface, 1f, 1f);
                             crop.invoke(tx, surface, -1, -1);
+                            cornerRadius.invoke(tx, surface, 0f);
                             apply.invoke(tx);
                         } finally {
                             closeTransaction(tx);

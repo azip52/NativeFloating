@@ -32,8 +32,8 @@ public final class DragPlacementTest {
     }
 
     @Test
-    public void restoredCaptionUsesTheSameHeightAsTheScaledCaption() {
-        assertEquals(58, DragPlacement.captionHeight(117, 300, 605));
-        assertEquals(117, DragPlacement.captionHeight(117, 605, 605));
+    public void fixedControlsLeaveTheDragHandleBetweenTheButtons() {
+        assertEquals(63, DragPlacement.captionHandleOffset(124, 28, 2, 3, 26));
+        assertEquals(111, DragPlacement.captionHandleOffset(248, 28, 2, 3, 26));
     }
 }

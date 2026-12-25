@@ -43,11 +43,15 @@ final class FreeformTask {
     private static final long VERIFY_DELAY_MS = 250;
     private static final long CONTROL_REFRESH_MS = 250;
     private static final long MOVE_INTERVAL_MS = 32;
+    private static final long VIDEO_HANDOFF_TIMEOUT_MS = 1_200;
+    private static final long VIDEO_HANDOFF_POLL_MS = 50;
     private static final long CHANGE_TIMEOUT_MS = 2_000;
     private static final int VERIFY_ATTEMPTS = 4;
     private static final int WINDOW_INSETS = WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout();
     private static final String FEATURE_FREEFORM = "android.software.freeform_window_management";
     private static final String MANAGE_TASKS = "android.permission.MANAGE_ACTIVITY_TASKS";
+    private static final ComponentName VLC_VIDEO =
+            new ComponentName("org.videolan.vlc", "org.videolan.vlc.gui.video.VideoPlayerActivity");
 
     private final Platform platform;
     private final ViewportWire viewportWire;
@@ -88,6 +92,9 @@ final class FreeformTask {
     private static final class Viewport {
         boolean captured;
         boolean active;
+        boolean initialPlacement;
+        boolean awaitVideoStop;
+        long videoHandoffBy;
         long readyBy;
         Rect visual;
     }
@@ -106,7 +113,6 @@ final class FreeformTask {
         final Request request;
         final Rect origin;
         final Rect safe;
-        final int minimumTop;
         final Rect pending;
         final Rect submitted = new Rect();
         final Drag kind;
@@ -114,14 +120,12 @@ final class FreeformTask {
         long expiresAt;
         boolean released;
 
-        WindowDrag(Request request, Rect origin, Rect safe, int captionHeight, Drag kind, int displayWidth) {
+        WindowDrag(Request request, Rect origin, Rect safe, Drag kind, int displayWidth) {
             this.request = request;
             this.origin = origin;
             this.safe = safe;
             this.kind = kind;
             this.displayWidth = displayWidth;
-            this.minimumTop = safe.top + (origin.height() + captionHeight <= safe.height()
-                    ? captionHeight : 0);
             pending = new Rect(origin);
         }
 
@@ -140,7 +144,7 @@ final class FreeformTask {
                 return;
             }
             int left = DragPlacement.clamp(origin.left + dx, safe.left, safe.right - origin.width());
-            int top = DragPlacement.clamp(origin.top + dy, minimumTop, safe.bottom - origin.height());
+            int top = DragPlacement.clamp(origin.top + dy, safe.top, safe.bottom - origin.height());
             pending.set(origin);
             pending.offsetTo(left, top);
         }
@@ -157,7 +161,8 @@ final class FreeformTask {
             if (!eligible(task, launcher) || hasFreeform(tasks) || docked.size() >= MAX_MANAGED_APPS) {
                 return null;
             }
-            String packageName = ((ComponentName) platform.topActivity.get(task)).getPackageName();
+            ComponentName top = (ComponentName) platform.topActivity.get(task);
+            String packageName = top.getPackageName();
             for (Docked entry : docked.values()) {
                 if (entry.request.packageName.equals(packageName)) {
                     return null;
@@ -176,6 +181,7 @@ final class FreeformTask {
             Rect captured = viewportWire == null ? null : viewportWire.capture(binder, viewportOwner);
             if (captured != null && !captured.isEmpty()) {
                 viewport.captured = true;
+                viewport.awaitVideoStop = VLC_VIDEO.equals(top) && captured.width() > captured.height();
                 bounds = captured;
                 log.accept("VIEWPORT_CAPTURED task=" + taskId + " logical=" + bounds.toShortString());
             } else {
@@ -224,6 +230,9 @@ final class FreeformTask {
                 return;
             }
 
+            if (request.viewport.awaitVideoStop && !awaitVideoHandoff(request, task)) {
+                return;
+            }
             Rect bounds = initialBounds(request);
             if (bounds.isEmpty()) {
                 abandon(request);
@@ -231,6 +240,7 @@ final class FreeformTask {
                 return;
             }
             Object transaction = platform.newTransaction.newInstance();
+            request.viewport.initialPlacement = true;
             setFreeform(transaction, task, request, bounds);
             submit(transaction);
             log.accept("FREEFORM_REQUEST task=" + request.taskId + " bounds=" + bounds.toShortString());
@@ -240,6 +250,32 @@ final class FreeformTask {
             abandon(request);
             log.accept("FREEFORM_REQUEST_FAILED task=" + request.taskId + " " + describe(failure));
         }
+    }
+
+    private boolean awaitVideoHandoff(Request request, Object task) throws IllegalAccessException {
+        if (!VLC_VIDEO.equals(platform.topActivity.get(task))) {
+            abandon(request);
+            return false;
+        }
+        long now = SystemClock.uptimeMillis();
+        Viewport viewport = request.viewport;
+        if (viewport.videoHandoffBy == 0) {
+            viewport.videoHandoffBy = Math.min(now + VIDEO_HANDOFF_TIMEOUT_MS,
+                    request.expiresAt - VERIFY_DELAY_MS - VIDEO_HANDOFF_POLL_MS);
+            log.accept("VIEWPORT_VIDEO_HANDOFF_WAIT task=" + request.taskId);
+        }
+        int result = viewportWire.send(ViewportWire.ENTRY_READY, request.token, null, viewportOwner);
+        if (result == ViewportWire.APPLIED && now < viewport.videoHandoffBy) {
+            log.accept("VIEWPORT_VIDEO_HANDOFF_STOPPED task=" + request.taskId);
+            return true;
+        }
+        if (result == ViewportWire.BUSY && now + VIDEO_HANDOFF_POLL_MS < viewport.videoHandoffBy) {
+            main.postDelayed(() -> apply(request), VIDEO_HANDOFF_POLL_MS);
+        } else {
+            log.accept("VIEWPORT_VIDEO_HANDOFF_SKIPPED task=" + request.taskId + " status=" + result);
+            abandon(request);
+        }
+        return false;
     }
 
     private void verify(Request request, int attempts) {
@@ -327,7 +363,7 @@ final class FreeformTask {
             }
             Rect display = new Rect();
             safeBounds(request.launcher, display);
-            windowDrag = new WindowDrag(request, bounds, safe, managed.controls.height(), kind, display.width());
+            windowDrag = new WindowDrag(request, bounds, safe, kind, display.width());
             return true;
         } catch (ReflectiveOperationException | RuntimeException failure) {
             log.accept("FREEFORM_MOVE_FAILED task=" + request.taskId + " " + describe(failure));
@@ -542,7 +578,8 @@ final class FreeformTask {
                 Rect safe = managed.controls.safeBounds();
                 Rect visual = request.viewport.visual;
                 if (!safe.isEmpty() && !safe.contains(visual)) {
-                    Rect fitted = fitBounds(request.originalBounds, visual, safe);
+                    Rect fitted = request.viewport.initialPlacement
+                            ? initialBounds(request) : fitBounds(request.originalBounds, visual, safe);
                     if (!fitted.isEmpty() && !fitted.equals(visual)) {
                         int result = viewportWire.send(ViewportWire.PRESENT, request.token, fitted, viewportOwner);
                         if (result != ViewportWire.APPLIED) {
@@ -566,6 +603,7 @@ final class FreeformTask {
                         return;
                     }
                     request.viewport.active = true;
+                    request.viewport.initialPlacement = false;
                     log.accept("VIEWPORT_ATTACHED task=" + request.taskId
                             + " logical=" + platform.bounds(task).toShortString()
                             + " visual=" + request.viewport.visual.toShortString());
@@ -917,7 +955,7 @@ final class FreeformTask {
 
     private Rect initialBounds(Request request) {
         Rect display = new Rect();
-        Rect safe = safeBounds(request.launcher, display);
+        Rect safe = placementBounds(request, display);
         if (safe.isEmpty()) {
             return new Rect();
         }
@@ -931,8 +969,16 @@ final class FreeformTask {
     }
 
     private Rect restoredBounds(Docked item) {
-        Rect safe = safeBounds(item.request.launcher, new Rect());
+        Rect safe = placementBounds(item.request, new Rect());
         return fitBounds(item.request.originalBounds, item.windowBounds, safe);
+    }
+
+    private Rect placementBounds(Request request, Rect display) {
+        Rect safe = safeBounds(request.launcher, display);
+        if (request.viewport.captured && !safe.isEmpty()) {
+            FreeformControls.reserveCornerSpace(safe, request.launcher.getResources().getDisplayMetrics().density);
+        }
+        return safe;
     }
 
     private Rect fitBounds(Rect logical, Rect previous, Rect safe) {

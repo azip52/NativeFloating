@@ -21,8 +21,13 @@ final class DragPlacement {
         return Math.min(logicalWidth, Math.min(requestedWidth, Math.min(availableWidth, widthAtHeight)));
     }
 
-    static int captionHeight(int nominalHeight, int windowWidth, int nominalWidth) {
-        return Math.max(1, Math.round((float) nominalHeight * windowWidth / nominalWidth));
+    static int captionHandleOffset(int windowWidth, int buttonWidth, int gap, int margin, int handleWidth) {
+        int firstFree = margin + 2 * (buttonWidth + gap);
+        int lastFree = windowWidth - margin - buttonWidth - gap - handleWidth;
+        if (lastFree < firstFree) {
+            return (firstFree + lastFree) / 2;
+        }
+        return clamp((windowWidth - handleWidth) / 2, firstFree, lastFree);
     }
 
     static int nearestSlot(int desired, int minimum, int maximum, int spacing, int[] occupied) {

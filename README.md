@@ -4,7 +4,7 @@ NativeFloating 是一个面向类原生 Android 的浮窗模块。用户从前�
 
 项目处于早期开发。首版以 Pixel 11 Pro XL 上的 Android 17（API 37）、手势导航和 Root + LSPosed 为开发及验收目标。
 
-当前构建 `0.1.0-dev.13` 在原生手势交接前保存前台应用的布局尺寸、密度、方向和窗口边距，并在合成浮窗期间将这些布局配置送给受管任务。恢复时沿用保存的外框尺寸，按钮栏按外框宽度计算。移动和缩放通过同一笔合成事务更新画面与控件，系统转场期间等待任务表面可用。缺少系统侧作用域或接口时，使用系统原生浮窗和传统拖动。内容触控、横屏布局和视频画面仍需真机验证，导航手势路由仍在开发。
+当前构建 `0.1.0-dev.14` 在原生手势交接前保存前台应用的布局尺寸、密度、方向和窗口边距。应用画面和固定尺寸的控件通过同一笔合成事务移动。按钮位于浮窗内，合成路径为画面应用圆角裁剪，底角提供白色外沿缩放弧线。VLC 横屏播放页会先等待原生回桌面流程送达停止状态，再切换回同一任务的浮窗，使播放器有机会按自身生命周期重新建立视频输出。缺少系统侧作用域或接口时，使用系统原生浮窗和传统拖动。VLC 播放行为仍需真机验证，导航手势路由仍在开发。
 
 ## 唯一触发入口
 
@@ -67,7 +67,7 @@ NativeFloating 是一个面向类原生 Android 的浮窗模块。用户从前�
 
 包名为 `io.github.azip52.nativefloating`。在 Xposed 中同时勾选 Pixel Launcher 和系统框架（System Framework），启用并重启后，从支持多窗口的普通全屏应用做一次长上滑，然后依次验证最小化、侧边恢复、点击另一应用图标进行交换，以及关闭后从最近任务返回。可通过 `adb logcat -d -s NativeFloating` 查看 `FREEFORM_ENTERED`、`FREEFORM_MINIMIZED`、`FREEFORM_RESTORED`、`FREEFORM_CLOSED` 和 `FREEFORM_MAXIMIZED` 的任务 ID。普通回桌面和普通进入最近任务保持系统行为。
 
-系统侧合成就绪时会记录 `VIEWPORT_SERVER_READY`，接管前记录 `VIEWPORT_CAPTURED`。拖动顶部横条或底角后，可用 `FREEFORM_MOVED` 与 `FREEFORM_SCALED` 比较外框与逻辑边界。真机验收包括缩放后收起并恢复、检查横屏内容是否完整、播放视频时拖动，以及确认缩放后的触控位置。拖动侧边图标后，`FREEFORM_DOCK_MOVED` 记录当前边缘和纵向位置。
+系统侧合成就绪时会记录 `VIEWPORT_SERVER_READY`，接管前记录 `VIEWPORT_CAPTURED`。VLC 横屏播放页记录 `VIEWPORT_VIDEO_HANDOFF_WAIT` 和 `VIEWPORT_VIDEO_HANDOFF_STOPPED`，可与解码器连接新表面的时间对照。拖动顶部横条或底角后，可用 `FREEFORM_MOVED` 与 `FREEFORM_SCALED` 比较外框与逻辑边界。真机验收包括缩放后收起并恢复、检查横屏内容是否完整、播放视频时拖动，以及确认缩放后的触控位置。拖动侧边图标后，`FREEFORM_DOCK_MOVED` 记录当前边缘和纵向位置。
 
 ## 参考代码
 

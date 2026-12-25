@@ -14,23 +14,23 @@ import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.WindowMetrics;
-import android.widget.LinearLayout;
 
-/** A small, non-focusable control window aligned with the owned freeform task. */
+import java.util.ArrayList;
+import java.util.List;
+
+/** Fixed-size control surfaces positioned from the displayed task frame. */
 final class FreeformControls {
     static final String OVERLAY_PERMISSION = "android.permission.SYSTEM_APPLICATION_OVERLAY";
+    static final String WINDOW_TITLE = "NativeFloating controls";
+    static final int HANDLE_OVERHANG_DP = 4;
+    static final int CORNER_RADIUS_DP = 12;
     private static final int SAFE_INSETS = WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout();
 
     private final WindowManager windows;
-    private final WindowManager.LayoutParams params;
-    private final int buttonSize;
-    private final LinearLayout toolbar;
-    private final DragHandle handle;
-    private final DragTouch dragTouch;
-    private final ResizeCorner leftCorner;
-    private final ResizeCorner rightCorner;
+    private final List<Control> items = new ArrayList<>();
+    private final float density;
+    private final boolean resizeEnabled;
     private final Rect lastBounds = new Rect();
-    private final Rect lastSafeBounds = new Rect();
     private boolean attached;
 
     FreeformControls(Context launcher, Runnable maximize, Runnable minimize, Runnable close,
@@ -40,43 +40,23 @@ final class FreeformControls {
         if (display == null) {
             throw new IllegalStateException("Default display is unavailable");
         }
-        int type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
-        Context windowContext = launcher.createWindowContext(display, type, null);
-        windows = windowContext.getSystemService(WindowManager.class);
-        int size = Math.round(48 * windowContext.getResources().getDisplayMetrics().density);
-        buttonSize = size;
-        params = new WindowManager.LayoutParams(size, size, type,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                        | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                PixelFormat.TRANSLUCENT);
-        params.gravity = Gravity.TOP | Gravity.LEFT;
-        params.setFitInsetsTypes(0);
-        params.setTitle("NativeFloating controls");
-
-        toolbar = new LinearLayout(windowContext);
-        toolbar.setGravity(Gravity.CENTER_VERTICAL);
-        toolbar.addView(button(windowContext, Action.MAXIMIZE, "恢复全屏", maximize), size, size);
-        toolbar.addView(button(windowContext, Action.MINIMIZE, "收起浮窗", minimize), size, size);
-        handle = new DragHandle(windowContext);
-        dragTouch = new DragTouch(handle, move);
-        handle.setOnTouchListener(dragTouch);
-        toolbar.addView(handle, new LinearLayout.LayoutParams(0, size, 1f));
-        toolbar.addView(button(windowContext, Action.CLOSE, "关闭浮窗", close), size, size);
-        leftCorner = resizeLeft == null ? null : new ResizeCorner(windowContext, true, resizeLeft);
-        rightCorner = resizeRight == null ? null : new ResizeCorner(windowContext, false, resizeRight);
+        Context context = launcher.createWindowContext(display, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                null);
+        windows = context.getSystemService(WindowManager.class);
+        density = context.getResources().getDisplayMetrics().density;
+        resizeEnabled = resizeLeft != null && resizeRight != null;
+        items.add(new Control(context, Part.MAXIMIZE, "恢复全屏", maximize, null));
+        items.add(new Control(context, Part.MINIMIZE, "收起浮窗", minimize, null));
+        items.add(new Control(context, Part.MOVE, "移动浮窗", null, move));
+        items.add(new Control(context, Part.CLOSE, "关闭浮窗", close, null));
+        if (resizeEnabled) {
+            items.add(new Control(context, Part.LEFT, "从左下角缩放浮窗", null, resizeLeft));
+            items.add(new Control(context, Part.RIGHT, "从右下角缩放浮窗", null, resizeRight));
+        }
     }
 
-    private static View button(Context context, Action action, String description, Runnable callback) {
-        View button = new CaptionButton(context, action);
-        button.setContentDescription(description);
-        button.setOnClickListener(view -> callback.run());
-        button.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
-        return button;
-    }
-
-    int height() {
-        return params.height;
+    private int px(float dp) {
+        return Math.round(dp * density);
     }
 
     boolean isAttached() {
@@ -88,142 +68,115 @@ final class FreeformControls {
         Rect safe = new Rect(metrics.getBounds());
         Insets insets = metrics.getWindowInsets().getInsetsIgnoringVisibility(SAFE_INSETS);
         safe.inset(insets.left, insets.top, insets.right, insets.bottom);
+        if (resizeEnabled) {
+            reserveCornerSpace(safe, density);
+        }
         return safe;
     }
 
-    boolean show(Rect taskBounds) {
-        Rect safe = safeBounds();
-        if (attached && lastBounds.equals(taskBounds) && lastSafeBounds.equals(safe)) {
-            return false;
-        }
-        if (safe.width() < 3 * buttonSize || safe.height() < buttonSize) {
-            hide();
-            return false;
-        }
+    static void reserveCornerSpace(Rect safe, float density) {
+        int overhang = Math.round(HANDLE_OVERHANG_DP * density);
+        safe.inset(overhang, 0, overhang, overhang);
+    }
 
-        if (leftCorner == null) {
-            params.height = buttonSize;
-            params.width = Math.min(safe.width(), Math.max(4 * buttonSize, taskBounds.width()));
-        } else {
-            int displayWidth = windows.getMaximumWindowMetrics().getBounds().width();
-            int nominalWidth = Math.max(4 * buttonSize, Math.round(displayWidth * 0.56f));
-            params.width = taskBounds.width();
-            params.height = DragPlacement.captionHeight(buttonSize, params.width, nominalWidth);
-            for (int i = 0; i < toolbar.getChildCount(); i++) {
-                View item = toolbar.getChildAt(i);
-                var layout = (LinearLayout.LayoutParams) item.getLayoutParams();
-                layout.height = params.height;
-                if (item != handle) {
-                    layout.width = params.height;
-                }
-                item.setLayoutParams(layout);
-            }
+    boolean show(Rect bounds) {
+        if (attached && lastBounds.equals(bounds)) {
+            return false;
         }
-        params.x = Math.max(safe.left, Math.min(taskBounds.left, safe.right - params.width));
-        params.y = Math.max(safe.top, Math.min(taskBounds.top - params.height, safe.bottom - params.height));
         boolean newlyAttached = !attached;
-        if (attached) {
-            windows.updateViewLayout(toolbar, params);
-        } else {
-            windows.addView(toolbar, params);
-            attached = true;
+        for (Control item : items) {
+            item.show(frame(item, bounds));
         }
-        lastBounds.set(taskBounds);
-        lastSafeBounds.set(safe);
-        if (leftCorner != null) {
-            leftCorner.show(taskBounds);
-            rightCorner.show(taskBounds);
-        }
+        lastBounds.set(bounds);
+        attached = true;
         return newlyAttached;
     }
 
     ViewportWire.Chrome[] pose(Rect bounds) {
-        float scale = (float) bounds.width() / lastBounds.width();
-        int width = Math.round(params.width * scale);
-        int height = Math.round(params.height * scale);
-        int left = DragPlacement.clamp(bounds.left, lastSafeBounds.left, lastSafeBounds.right - width);
-        int top = DragPlacement.clamp(bounds.top - height, lastSafeBounds.top, lastSafeBounds.bottom - height);
-        var bar = new ViewportWire.Chrome(toolbar.getWindowToken(),
-                new Rect(left, top, left + width, top + height), scale);
-        return new ViewportWire.Chrome[]{bar, leftCorner.pose(bounds), rightCorner.pose(bounds)};
+        var chrome = new ViewportWire.Chrome[items.size()];
+        for (int i = 0; i < items.size(); i++) {
+            Control item = items.get(i);
+            chrome[i] = new ViewportWire.Chrome(item.view.getWindowToken(), frame(item, bounds));
+        }
+        return chrome;
+    }
+
+    private Rect frame(Control item, Rect bounds) {
+        int gap = px(2);
+        int margin = px(3);
+        int button = px(28);
+        int x;
+        int y = bounds.top + margin;
+        switch (item.part) {
+            case MAXIMIZE -> x = bounds.left + margin;
+            case MINIMIZE -> x = bounds.left + margin + button + gap;
+            case CLOSE -> x = bounds.right - margin - button;
+            case MOVE -> x = bounds.left + DragPlacement.captionHandleOffset(bounds.width(),
+                    button, gap, margin, item.layout.width);
+            case LEFT, RIGHT -> {
+                int overhang = px(HANDLE_OVERHANG_DP);
+                x = item.part == Part.LEFT ? bounds.left - overhang
+                        : bounds.right + overhang - item.layout.width;
+                y = bounds.bottom + overhang - item.layout.height;
+            }
+            default -> throw new IllegalStateException("Unknown window control");
+        }
+        return new Rect(x, y, x + item.layout.width, y + item.layout.height);
     }
 
     void cancelDrag() {
-        dragTouch.cancel(handle);
-        if (leftCorner != null) {
-            leftCorner.touch.cancel(leftCorner.view);
-            rightCorner.touch.cancel(rightCorner.view);
+        for (Control item : items) {
+            if (item.touch != null) {
+                item.touch.cancel(item.view);
+            }
         }
     }
 
     void hide() {
         cancelDrag();
-        if (leftCorner != null) {
-            leftCorner.hide();
-            rightCorner.hide();
+        for (Control item : items) {
+            item.hide();
         }
-        if (attached) {
-            attached = false;
-            lastBounds.setEmpty();
-            try {
-                windows.removeViewImmediate(toolbar);
-            } catch (IllegalArgumentException alreadyDetached) {
-                // The system may have removed the window during a display change.
-            }
-        }
+        attached = false;
+        lastBounds.setEmpty();
     }
 
-    private enum Action { MAXIMIZE, MINIMIZE, CLOSE }
+    private enum Part { MAXIMIZE, MINIMIZE, MOVE, CLOSE, LEFT, RIGHT }
 
-    private final class ResizeCorner {
+    private final class Control {
+        final Part part;
         final View view;
         final DragTouch touch;
         final WindowManager.LayoutParams layout;
-        final boolean left;
         boolean shown;
 
-        ResizeCorner(Context context, boolean left, DragTouch.Callbacks move) {
-            this.left = left;
-            int size = Math.round(44 * context.getResources().getDisplayMetrics().density);
-            layout = new WindowManager.LayoutParams(size, size, params.type, params.flags, params.format);
-            layout.gravity = params.gravity;
+        Control(Context context, Part part, String label, Runnable click, DragTouch.Callbacks drag) {
+            this.part = part;
+            boolean corner = part == Part.LEFT || part == Part.RIGHT;
+            int size = px(corner ? 30 : 28);
+            int width = part == Part.MOVE ? px(26) : size;
+            layout = new WindowManager.LayoutParams(width, size,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT);
+            layout.gravity = Gravity.TOP | Gravity.LEFT;
             layout.setFitInsetsTypes(0);
-            layout.setTitle("NativeFloating resize handle");
-            view = new View(context) {
-                private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            layout.setTitle(WINDOW_TITLE);
 
-                @Override
-                protected void onDraw(Canvas canvas) {
-                    float unit = getWidth() / 44f;
-                    canvas.save();
-                    canvas.scale(unit, unit);
-                    if (!left) {
-                        canvas.translate(44, 0);
-                        canvas.scale(-1, 1);
-                    }
-                    paint.setColor(0xff252b38);
-                    canvas.drawRoundRect(3, 26, 18, 41, 4, 4, paint);
-                    paint.setColor(Color.WHITE);
-                    paint.setStrokeWidth(1.5f);
-                    canvas.drawLine(7, 36, 13, 30, paint);
-                    canvas.drawLine(9, 38, 15, 32, paint);
-                    canvas.restore();
-                }
-            };
-            view.setContentDescription(left ? "从左下角缩放浮窗" : "从右下角缩放浮窗");
-            touch = new DragTouch(view, move);
-            view.setOnTouchListener(touch);
+            view = new ControlView(context, part);
+            view.setContentDescription(label);
+            if (click != null) {
+                view.setOnClickListener(ignored -> click.run());
+            }
+            touch = drag == null ? null : new DragTouch(view, drag);
+            if (touch != null) {
+                view.setOnTouchListener(touch);
+            }
         }
 
-        ViewportWire.Chrome pose(Rect bounds) {
-            int x = left ? bounds.left : bounds.right - layout.width;
-            int y = bounds.bottom - layout.height;
-            return new ViewportWire.Chrome(view.getWindowToken(),
-                    new Rect(x, y, x + layout.width, y + layout.height), 1f);
-        }
-
-        void show(Rect bounds) {
-            Rect frame = pose(bounds).frame();
+        void show(Rect frame) {
             layout.x = frame.left;
             layout.y = frame.top;
             if (shown) {
@@ -242,68 +195,73 @@ final class FreeformControls {
             try {
                 windows.removeViewImmediate(view);
             } catch (IllegalArgumentException alreadyDetached) {
-                // The display may have disposed the window already.
+                // The display may have disposed of the control already.
             }
         }
     }
 
-    private static final class DragHandle extends View {
+    private final class ControlView extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Part part;
 
-        DragHandle(Context context) {
+        ControlView(Context context, Part part) {
             super(context);
-            setContentDescription("移动浮窗");
+            this.part = part;
         }
 
         @Override
         protected void onDraw(Canvas canvas) {
-            float halfWidth = Math.min(getHeight() * 0.38f, getWidth() * 0.38f);
-            float x = getWidth() / 2f;
-            float y = getHeight() / 2f;
-            float radius = getHeight() / 12f;
-            paint.setColor(0xff252b38);
-            canvas.drawRoundRect(x - halfWidth - radius, y - 2 * radius,
-                    x + halfWidth + radius, y + 2 * radius, 2 * radius, 2 * radius, paint);
-            paint.setColor(Color.WHITE);
-            canvas.drawRoundRect(x - halfWidth, y - radius / 2,
-                    x + halfWidth, y + radius / 2, radius / 2, radius / 2, paint);
-        }
-    }
-
-    private static final class CaptionButton extends View {
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Action action;
-
-        CaptionButton(Context context, Action action) {
-            super(context);
-            this.action = action;
-        }
-
-        @Override
-        protected void onDraw(Canvas canvas) {
-            float unit = Math.min(getWidth(), getHeight()) / 48f;
             canvas.save();
-            canvas.scale(unit, unit);
-            paint.setStyle(Paint.Style.FILL);
-            paint.setColor(isPressed() ? 0xff454d5e : 0xff252b38);
-            canvas.drawRoundRect(1f, 1f, 47f, 47f, 13f, 13f, paint);
-            paint.setColor(Color.WHITE);
-            paint.setStrokeWidth(2.1f);
-            paint.setStrokeCap(Paint.Cap.ROUND);
-            switch (action) {
-                case MAXIMIZE -> canvas.drawLines(new float[]{
-                        15, 22, 15, 15, 15, 15, 22, 15,
-                        26, 15, 33, 15, 33, 15, 33, 22,
-                        33, 26, 33, 33, 33, 33, 26, 33,
-                        22, 33, 15, 33, 15, 33, 15, 26
-                }, paint);
-                case MINIMIZE -> canvas.drawLine(15, 28, 33, 28, paint);
-                case CLOSE -> {
-                    canvas.drawLine(16, 16, 32, 32, paint);
-                    canvas.drawLine(32, 16, 16, 32, paint);
-                }
+            canvas.scale(density, density);
+            if (part == Part.LEFT || part == Part.RIGHT) {
+                drawCorner(canvas);
+            } else if (part == Part.MOVE) {
+                paint.setColor(Color.WHITE);
+                canvas.drawRoundRect(2, 12.5f, 24, 15.5f, 1.5f, 1.5f, paint);
+            } else {
+                drawButton(canvas);
             }
             canvas.restore();
+        }
+
+        private void drawButton(Canvas canvas) {
+            paint.setStyle(Paint.Style.FILL);
+            paint.setShadowLayer(1.5f, 0, 1, 0x80000000);
+            paint.setColor(isPressed() ? 0xffc4c7cb : 0xffe1e3e6);
+            canvas.drawCircle(14, 14, 10, paint);
+            paint.clearShadowLayer();
+            paint.setColor(0xff3f454c);
+            paint.setStrokeWidth(1.6f);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            switch (part) {
+                case MAXIMIZE -> canvas.drawLines(new float[]{
+                        16, 12, 19, 9, 15.5f, 9, 19, 9, 19, 9, 19, 12.5f,
+                        12, 16, 9, 19, 9, 15.5f, 9, 19, 9, 19, 12.5f, 19
+                }, paint);
+                case MINIMIZE -> canvas.drawLine(9, 14, 19, 14, paint);
+                case CLOSE -> {
+                    canvas.drawLine(10, 10, 18, 18, paint);
+                    canvas.drawLine(18, 10, 10, 18, paint);
+                }
+                default -> { }
+            }
+        }
+
+        private void drawCorner(Canvas canvas) {
+            if (part == Part.RIGHT) {
+                canvas.translate(30, 0);
+                canvas.scale(-1, 1);
+            }
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setColor(Color.WHITE);
+            paint.setStrokeWidth(2.6f);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            float center = CORNER_RADIUS_DP + HANDLE_OVERHANG_DP;
+            float radius = CORNER_RADIUS_DP + 2;
+            float y = 30 - center;
+            canvas.drawArc(center - radius, y - radius, center + radius, y + radius,
+                    90, 90, false, paint);
+            paint.setStyle(Paint.Style.FILL);
         }
     }
 }

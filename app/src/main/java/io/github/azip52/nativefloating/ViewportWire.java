@@ -8,23 +8,24 @@ import android.os.RemoteException;
 
 /** The private presentation extension on the existing window organizer Binder. */
 final class ViewportWire {
-    static final String DESCRIPTOR = "io.github.azip52.nativefloating.viewport.v2";
+    static final String DESCRIPTOR = "io.github.azip52.nativefloating.viewport.v3";
     static final int TRANSACTION = IBinder.LAST_CALL_TRANSACTION - 1741;
     static final int START = 1;
     static final int PRESENT = 2;
     static final int STOP = 3;
     static final int CAPTURE = 4;
+    static final int ENTRY_READY = 5;
     static final int REJECTED = 0;
     static final int APPLIED = 1;
     static final int BUSY = 2;
+    static final int MAX_CONTROLS = 6;
 
     private record Response(int status, Rect viewport) {}
 
-    record Chrome(IBinder window, Rect frame, float scale) {
+    record Chrome(IBinder window, Rect frame) {
         void writeTo(Parcel data) {
             data.writeStrongBinder(window);
             data.writeTypedObject(frame, 0);
-            data.writeFloat(scale);
         }
     }
 

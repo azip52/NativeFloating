@@ -41,6 +41,7 @@ final class ViewportLayout {
     private final Method activityByToken;
     private final Method activityTask;
     private final Method activityConfig;
+    private final Method activityState;
     private final Method windowInsets;
     private final Constructor<?> copyInsets;
     private final Method setInsets;
@@ -95,6 +96,7 @@ final class ViewportLayout {
         activityByToken = ViewportServer.method(activity, "forTokenLocked", IBinder.class);
         activityTask = ViewportServer.method(activity, "getTask");
         activityConfig = ViewportServer.method(activity, "getConfiguration");
+        activityState = ViewportServer.method(activity, "getState");
         windowInsets = ViewportServer.method(window, "getInsetsState");
         copyInsets = insetsState.getConstructor(insetsState, boolean.class);
         setInsets = ViewportServer.method(insetsState, "set", insetsState, boolean.class);
@@ -134,6 +136,12 @@ final class ViewportLayout {
         return new Snapshot(configuration, original, copy((Rect) appBounds.invoke(window)),
                 copy((Rect) maxBounds.invoke(window)), logical, (Integer) rotation.invoke(window),
                 (Integer) displayRotation.invoke(window), insets);
+    }
+
+    boolean hasStopped(Object task) throws ReflectiveOperationException {
+        Object top = topActivity.invoke(task);
+        return top != null && activityState.invoke(top) instanceof Enum<?> state
+                && state.name().equals("STOPPED");
     }
 
     private Configuration configuration(Configuration outgoing, Active active) throws ReflectiveOperationException {
