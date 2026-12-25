@@ -14,12 +14,16 @@ import android.os.Parcel;
 import android.util.Log;
 import android.view.WindowManager;
 
+import java.lang.reflect.Array;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
@@ -30,6 +34,8 @@ final class ViewportServer {
     private static final String LAUNCHER = "com.google.android.apps.nexuslauncher";
     private static final int FULLSCREEN = 1;
     private static final int FREEFORM = 5;
+    private static final int REPAIR_ATTEMPTS = 12;
+    private static final long REPAIR_INTERVAL_MS = 24;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Map<IBinder, Lease> leases = new ConcurrentHashMap<>();
     private final ViewportLayout clientLayout;
@@ -43,6 +49,7 @@ final class ViewportServer {
     private final Field windowMap;
     private final Field windowAttrs;
     private final Field transitionController;
+    private final Field surfaceAnimator;
     private final Method fromBinder;
     private final Method getParent;
     private final Method getBounds;
@@ -51,6 +58,11 @@ final class ViewportServer {
     private final Method getMode;
     private final Method getActivityType;
     private final Method getSurface;
+    private final Method getSyncTransaction;
+    private final Method hasSurfaceLeash;
+    private final Method changes;
+    private final Method changeContainer;
+    private final Method tokenBinder;
     private final Method windowUid;
     private final Method windowVisible;
     private final Method windowTask;
@@ -62,10 +74,13 @@ final class ViewportServer {
     private final Method crop;
     private final Method cornerRadius;
     private final Method apply;
+    private final Class<?> commitListener;
+    private final Method addCommitListener;
     private final Method setTaskBounds;
     private final Method setTaskMode;
     private final Method setAlwaysOnTop;
     private final Method inPlayingTransition;
+    private final Method inTransition;
     private volatile int launcherUid = -1;
     private volatile Object liveWm;
     private volatile Object liveLock;
@@ -77,6 +92,8 @@ final class ViewportServer {
         final ViewportLayout.Snapshot snapshot;
         final Rect visual = new Rect();
         boolean repaired;
+        boolean presented;
+        long generation;
 
         Lease(IBinder owner, IBinder.DeathRecipient death, Object task, ViewportLayout.Snapshot snapshot) {
             this.owner = owner;
@@ -98,6 +115,7 @@ final class ViewportServer {
         Class<?> wm = type(loader, "com.android.server.wm.WindowManagerService");
         Class<?> surface = type(loader, "android.view.SurfaceControl");
         Class<?> tx = type(loader, "android.view.SurfaceControl$Transaction");
+        Class<?> transitions = type(loader, "com.android.server.wm.TransitionController");
         taskType = type(loader, "com.android.server.wm.Task");
         taskDisplayArea = type(loader, "com.android.server.wm.TaskDisplayArea");
         atmService = field(controller, "mService");
@@ -108,6 +126,7 @@ final class ViewportServer {
         windowMap = field(wm, "mWindowMap");
         windowAttrs = field(window, "mAttrs");
         transitionController = field(container, "mTransitionController");
+        surfaceAnimator = field(container, "mSurfaceAnimator");
         fromBinder = method(container, "fromBinder", IBinder.class);
         getParent = method(container, "getParent");
         getBounds = method(container, "getBounds");
@@ -116,6 +135,11 @@ final class ViewportServer {
         getMode = method(container, "getWindowingMode");
         getActivityType = method(container, "getActivityType");
         getSurface = method(container, "getSurfaceControl");
+        getSyncTransaction = method(container, "getSyncTransaction");
+        hasSurfaceLeash = method(surfaceAnimator.getType(), "hasLeash");
+        changes = method(type(loader, "android.window.TransitionInfo"), "getChanges");
+        changeContainer = method(type(loader, "android.window.TransitionInfo$Change"), "getContainer");
+        tokenBinder = method(type(loader, "android.window.WindowContainerToken"), "asBinder");
         windowUid = method(window, "getOwningUid");
         windowVisible = method(window, "isVisible");
         windowTask = method(window, "getTask");
@@ -127,11 +151,13 @@ final class ViewportServer {
         crop = method(tx, "setWindowCrop", surface, int.class, int.class);
         cornerRadius = method(tx, "setCornerRadius", surface, float.class);
         apply = method(tx, "apply");
+        commitListener = type(loader, "android.view.SurfaceControl$TransactionCommittedListener");
+        addCommitListener = method(tx, "addTransactionCommittedListener", Executor.class, commitListener);
         setTaskBounds = method(taskType, "setBounds", Rect.class);
         setTaskMode = method(taskType, "setWindowingMode", int.class);
         setAlwaysOnTop = method(taskType, "setAlwaysOnTop", boolean.class);
-        inPlayingTransition = method(type(loader, "com.android.server.wm.TransitionController"),
-                "inPlayingTransition", container);
+        inPlayingTransition = method(transitions, "inPlayingTransition", container);
+        inTransition = method(transitions, "inTransition", container);
         clientLayout = new ViewportLayout(this, loader);
     }
 
@@ -140,17 +166,25 @@ final class ViewportServer {
         try {
             ViewportServer server = new ViewportServer(loader);
             Class<?> transition = type(loader, "com.android.server.wm.Transition");
-            Class<?> container = type(loader, "com.android.server.wm.WindowContainer");
-            Class<?> surface = type(loader, "android.view.SurfaceControl");
             Class<?> tx = type(loader, "android.view.SurfaceControl$Transaction");
-            Method reset = method(transition, "resetSurfaceTransform", tx, container, surface);
+            Class<?> displayArray = Array.newInstance(type(loader, "com.android.server.wm.DisplayContent"), 0)
+                    .getClass();
+            Method finish = method(transition, "buildFinishTransaction", tx,
+                    type(loader, "android.window.TransitionInfo"), displayArray);
+            Method prepareSurfaces = method(server.taskType, "prepareSurfaces");
             Method onTransact = method(type(loader, "com.android.server.wm.WindowOrganizerController"),
                     "onTransact", int.class, Parcel.class, Parcel.class, int.class);
             server.clientLayout.install(module, hooks);
-            hooks.add(module.hook(reset).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+            hooks.add(module.hook(finish).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
                         Object result = chain.proceed();
-                        server.onTransitionReset(chain.getArg(0), chain.getArg(1), chain.getArg(2));
+                        server.onTransitionFinish(chain.getArg(0), chain.getArg(1));
+                        return result;
+                    }));
+            hooks.add(module.hook(prepareSurfaces).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        server.onTaskSurfacesPrepared(chain.getThisObject());
                         return result;
                     }));
             hooks.add(module.hook(onTransact).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
@@ -278,6 +312,8 @@ final class ViewportServer {
             return false;
         }
         lease.repaired = false;
+        lease.presented = false;
+        lease.generation++;
         lease.visual.set(visual);
         return true;
     }
@@ -305,6 +341,9 @@ final class ViewportServer {
         if (playingTransition(lease.task)) {
             return ViewportWire.BUSY;
         }
+        if (hasLeash(lease.task)) {
+            return ViewportWire.BUSY;
+        }
         if (!usable(lease)) {
             // Display rotation can replace the requested task bounds while leaving its mode intact.
             if (lease.repaired || !taskDisplayArea.isInstance(getParent.invoke(lease.task))) {
@@ -328,6 +367,7 @@ final class ViewportServer {
             }
             apply.invoke(tx);
             lease.visual.set(visual);
+            lease.presented = true;
             return ViewportWire.APPLIED;
         } finally {
             closeTransaction(tx);
@@ -396,21 +436,127 @@ final class ViewportServer {
         cornerRadius.invoke(tx, surface, Math.min(radius, Math.min(logical.width(), logical.height()) / 2f));
     }
 
-    private void onTransitionReset(Object tx, Object task, Object surface) {
-        if (!taskType.isInstance(task)) {
+    private void onTransitionFinish(Object tx, Object info) {
+        if (leases.isEmpty()) {
             return;
         }
-        // The transition builds its finishing transaction under the WM lock.
+        // The shell finish transaction restores native geometry, including the unit matrix.
+        // Write our geometry after that reset, alongside the native reparent and cleanup.
         try {
+            List<?> participants = (List<?>) changes.invoke(info);
             for (Lease lease : leases.values()) {
-                if (lease.task == task && usable(lease) && validSurface(surface)
-                        && validPose(task, lease.logical(), lease.visual)) {
+                if (!canPresent(lease) || !ownsTransitionParticipant(lease.task, participants)) {
+                    continue;
+                }
+                Object surface = getSurface.invoke(lease.task);
+                if (validSurface(surface)) {
                     setPresentation(tx, surface, lease, lease.visual);
-                    return;
+                    repairAfterCommit(tx, lease);
                 }
             }
         } catch (ReflectiveOperationException | RuntimeException failure) {
             Log.w(TAG, "VIEWPORT_TRANSITION_FAILED", failure);
+        }
+    }
+
+    private boolean ownsTransitionParticipant(Object task, List<?> participants)
+            throws ReflectiveOperationException {
+        for (Object change : participants) {
+            Object token = changeContainer.invoke(change);
+            if (token == null) {
+                continue;
+            }
+            Object container = fromBinder.invoke(null, tokenBinder.invoke(token));
+            if (containsContainer(task, container) || containsContainer(container, task)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean containsContainer(Object parent, Object child) throws ReflectiveOperationException {
+        for (Object current = child; current != null; current = getParent.invoke(current)) {
+            if (parent == current) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean canPresent(Lease lease) throws ReflectiveOperationException {
+        return usable(lease) && validPose(lease.task, lease.logical(), lease.visual);
+    }
+
+    private boolean hasLeash(Object task) throws ReflectiveOperationException {
+        return (Boolean) hasSurfaceLeash.invoke(surfaceAnimator.get(task));
+    }
+
+    private boolean nativeOwnsSurface(Object task) throws ReflectiveOperationException {
+        return hasLeash(task) || (Boolean) inTransition.invoke(transitionController.get(task), task);
+    }
+
+    private void onTaskSurfacesPrepared(Object task) {
+        try {
+            for (Lease lease : leases.values()) {
+                if (lease.task == task && lease.presented && canPresent(lease) && !nativeOwnsSurface(task)) {
+                    Object surface = getSurface.invoke(task);
+                    if (validSurface(surface)) {
+                        // Follow window relayout and other native updates in the same transaction.
+                        setPresentation(getSyncTransaction.invoke(task), surface, lease, lease.visual);
+                    }
+                    return;
+                }
+            }
+        } catch (ReflectiveOperationException | RuntimeException failure) {
+            Log.w(TAG, "VIEWPORT_PREPARE_SURFACE_FAILED", failure);
+        }
+    }
+
+    private void repairAfterCommit(Object tx, Lease lease) throws ReflectiveOperationException {
+        long generation = lease.generation;
+        Executor executor = command -> main.post(command);
+        Object listener = Proxy.newProxyInstance(commitListener.getClassLoader(), new Class<?>[]{commitListener},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "onTransactionCommitted" -> {
+                        repairLateCommit(lease, generation, REPAIR_ATTEMPTS);
+                        yield null;
+                    }
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> proxy == args[0];
+                    case "toString" -> "NativeFloating transition commit listener";
+                    default -> null;
+                });
+        addCommitListener.invoke(tx, executor, listener);
+    }
+
+    private void repairLateCommit(Lease lease, long generation, int remaining) {
+        Object lock = liveLock;
+        if (lock == null) {
+            return;
+        }
+        synchronized (lock) {
+            try {
+                if (lease.generation != generation || !leases.containsValue(lease) || !canPresent(lease)) {
+                    return;
+                }
+                Object surface = getSurface.invoke(lease.task);
+                if (nativeOwnsSurface(lease.task) || !validSurface(surface)) {
+                    if (remaining > 1) {
+                        main.postDelayed(() -> repairLateCommit(lease, generation, remaining - 1),
+                                REPAIR_INTERVAL_MS);
+                    }
+                    return;
+                }
+                Object tx = transaction.newInstance();
+                try {
+                    setPresentation(tx, surface, lease, lease.visual);
+                    apply.invoke(tx);
+                } finally {
+                    closeTransaction(tx);
+                }
+            } catch (ReflectiveOperationException | RuntimeException failure) {
+                Log.w(TAG, "VIEWPORT_LATE_COMMIT_FAILED", failure);
+            }
         }
     }
 

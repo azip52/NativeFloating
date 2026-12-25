@@ -21,13 +21,16 @@ final class DragPlacement {
         return Math.min(logicalWidth, Math.min(requestedWidth, Math.min(availableWidth, widthAtHeight)));
     }
 
-    static int captionHandleOffset(int windowWidth, int buttonWidth, int gap, int margin, int handleWidth) {
+    record CaptionHandle(int offset, boolean belowButtons) {}
+
+    static CaptionHandle captionHandle(int windowWidth, int buttonWidth, int gap, int margin, int handleWidth) {
         int firstFree = margin + 2 * (buttonWidth + gap);
         int lastFree = windowWidth - margin - buttonWidth - gap - handleWidth;
+        int center = (windowWidth - handleWidth) / 2;
         if (lastFree < firstFree) {
-            return (firstFree + lastFree) / 2;
+            return new CaptionHandle(Math.max(0, center), true);
         }
-        return clamp((windowWidth - handleWidth) / 2, firstFree, lastFree);
+        return new CaptionHandle(clamp(center, firstFree, lastFree), false);
     }
 
     static int nearestSlot(int desired, int minimum, int maximum, int spacing, int[] occupied) {

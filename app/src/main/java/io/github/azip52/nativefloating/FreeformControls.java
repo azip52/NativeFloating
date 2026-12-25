@@ -24,6 +24,8 @@ final class FreeformControls {
     static final String WINDOW_TITLE = "NativeFloating controls";
     static final int HANDLE_OVERHANG_DP = 4;
     static final int CORNER_RADIUS_DP = 12;
+    private static final int HANDLE_LENGTH_DP = 44;
+    private static final int HANDLE_BACKGROUND_PX = 2;
     private static final int SAFE_INSETS = WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout();
 
     private final WindowManager windows;
@@ -111,8 +113,13 @@ final class FreeformControls {
             case MAXIMIZE -> x = bounds.left + margin;
             case MINIMIZE -> x = bounds.left + margin + button + gap;
             case CLOSE -> x = bounds.right - margin - button;
-            case MOVE -> x = bounds.left + DragPlacement.captionHandleOffset(bounds.width(),
-                    button, gap, margin, item.layout.width);
+            case MOVE -> {
+                var handle = DragPlacement.captionHandle(bounds.width(), button, gap, margin, item.layout.width);
+                x = bounds.left + handle.offset();
+                if (handle.belowButtons()) {
+                    y = Math.min(y + button, Math.max(bounds.top, bounds.bottom - item.layout.height));
+                }
+            }
             case LEFT, RIGHT -> {
                 int overhang = px(HANDLE_OVERHANG_DP);
                 x = item.part == Part.LEFT ? bounds.left - overhang
@@ -154,7 +161,7 @@ final class FreeformControls {
             this.part = part;
             boolean corner = part == Part.LEFT || part == Part.RIGHT;
             int size = px(corner ? 30 : 28);
-            int width = part == Part.MOVE ? px(26) : size;
+            int width = part == Part.MOVE ? px(HANDLE_LENGTH_DP + 4) + 2 * HANDLE_BACKGROUND_PX : size;
             layout = new WindowManager.LayoutParams(width, size,
                     WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
@@ -211,17 +218,32 @@ final class FreeformControls {
 
         @Override
         protected void onDraw(Canvas canvas) {
+            if (part == Part.MOVE) {
+                drawHandle(canvas);
+                return;
+            }
             canvas.save();
             canvas.scale(density, density);
             if (part == Part.LEFT || part == Part.RIGHT) {
                 drawCorner(canvas);
-            } else if (part == Part.MOVE) {
-                paint.setColor(Color.WHITE);
-                canvas.drawRoundRect(2, 12.5f, 24, 15.5f, 1.5f, 1.5f, paint);
             } else {
                 drawButton(canvas);
             }
             canvas.restore();
+        }
+
+        private void drawHandle(Canvas canvas) {
+            float radius = 1.5f * density;
+            float left = (getWidth() - HANDLE_LENGTH_DP * density) / 2f;
+            float right = getWidth() - left;
+            float top = getHeight() / 2f - radius;
+            float bottom = top + 2 * radius;
+            int border = HANDLE_BACKGROUND_PX;
+            paint.setColor(0xff3f454c);
+            canvas.drawRoundRect(left - border, top - border, right + border, bottom + border,
+                    radius + border, radius + border, paint);
+            paint.setColor(Color.WHITE);
+            canvas.drawRoundRect(left, top, right, bottom, radius, radius, paint);
         }
 
         private void drawButton(Canvas canvas) {
