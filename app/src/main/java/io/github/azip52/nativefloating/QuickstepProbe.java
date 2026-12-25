@@ -17,6 +17,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.WeakHashMap;
 import java.util.function.Consumer;
@@ -116,7 +117,8 @@ final class QuickstepProbe {
             if (axis > 0) {
                 OverviewSwipe gesture = gestures.computeIfAbsent(handler, ignored -> new OverviewSwipe());
                 gesture.observe(-displacement, axis);
-                if (gesture.needsThresholdFeedback() && singleRunningTaskId(handler) > 0) {
+                if (gesture.needsThresholdFeedback()
+                        && OverviewSwipe.creationTaskId(runningTaskIds(handler), expandedTaskId()) > 0) {
                     gesture.requestThresholdFeedback();
                     boolean hapticRequested = acknowledgeThreshold(handler);
                     log.accept("QUICKSTEP_THRESHOLD" + gesture.diagnosticProgress()
@@ -144,9 +146,13 @@ final class QuickstepProbe {
             return result;
         }
         try {
-            int taskId = singleRunningTaskId(handler);
+            int[] runningTasks = runningTaskIds(handler);
+            int expanded = expandedTaskId();
+            int taskId = OverviewSwipe.creationTaskId(runningTasks, expanded);
             if (taskId <= 0) {
-                log.accept("QUICKSTEP_RELEASE result=TASK_COUNT");
+                log.accept("QUICKSTEP_RELEASE target=" + endTarget.name() + " result=TASK_COUNT"
+                        + " running=" + Arrays.toString(runningTasks) + " expanded=" + expanded
+                        + gesture.diagnosticProgress());
                 return result;
             }
             log.accept("QUICKSTEP_CANDIDATE target=" + endTarget.name() + " task=" + taskId
@@ -166,13 +172,13 @@ final class QuickstepProbe {
         return result;
     }
 
-    private int singleRunningTaskId(Object handler) throws ReflectiveOperationException {
+    private int[] runningTaskIds(Object handler) throws ReflectiveOperationException {
         Object gestureState = targets.gestureState.get(handler);
-        if (gestureState == null) {
-            return -1;
-        }
-        int[] tasks = (int[]) targets.runningTasks.invoke(gestureState, false);
-        return OverviewSwipe.creationTaskId(tasks, freeform == null ? -1 : freeform.expandedTaskId());
+        return gestureState == null ? null : (int[]) targets.runningTasks.invoke(gestureState, false);
+    }
+
+    private int expandedTaskId() {
+        return freeform == null ? -1 : freeform.expandedTaskId();
     }
 
     private boolean acknowledgeThreshold(Object handler) {
