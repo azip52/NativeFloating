@@ -32,6 +32,11 @@ final class OverviewSwipe {
         return candidate;
     }
 
+    static boolean useClosingTask(int[] runningTasks, int expandedTaskId, int expandedAtStart, int closingId) {
+        return expandedTaskId > 0 && expandedAtStart == expandedTaskId && closingId > 0 && closingId != expandedTaskId
+                && runningTasks != null && runningTasks.length == 1 && runningTasks[0] == expandedTaskId;
+    }
+
     void observe(float upwardDisplacement, int axisLength) {
         if (!Float.isFinite(upwardDisplacement) || axisLength <= 0) {
             progress = 0f;

@@ -105,6 +105,22 @@ final class FreeformTask {
         return managed == null ? -1 : managed.request.taskId;
     }
 
+    record ClosingTask(int taskId, IBinder token, int expandedAtStart) {
+        boolean matches(int[] running, int expanded) {
+            return OverviewSwipe.useClosingTask(running, expanded, expandedAtStart, taskId);
+        }
+    }
+
+    ClosingTask closingFullscreen(Object task, Context launcher) throws ReflectiveOperationException {
+        if (managed == null || !eligible(task, launcher)
+                || isSystemPrompt((ComponentName) platform.topActivity.get(task))) {
+            return null;
+        }
+        Object token = platform.token.get(task);
+        IBinder binder = token == null ? null : platform.binder(token);
+        return binder == null ? null : new ClosingTask(platform.taskId.getInt(task), binder, expandedTaskId());
+    }
+
     private record Docked(Request request, Rect windowBounds) {}
 
     private enum Action { MAXIMIZE, MINIMIZE, CLOSE, RESTORE, CREATE }
@@ -152,7 +168,7 @@ final class FreeformTask {
         }
     }
 
-    Request prepare(Context launcher, int taskId) {
+    Request prepare(Context launcher, int taskId, IBinder expectedToken) {
         try {
             if (inFlight != null || change != null || windowDrag != null || !canOrganize(launcher)) {
                 return null;
@@ -171,7 +187,7 @@ final class FreeformTask {
                 return null;
             }
             IBinder binder = platform.binder(token);
-            if (binder == null) {
+            if (binder == null || (expectedToken != null && !expectedToken.equals(binder))) {
                 return null;
             }
             var viewport = new Viewport();

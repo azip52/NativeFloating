@@ -18,7 +18,9 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.function.Consumer;
 
@@ -33,6 +35,7 @@ final class QuickstepProbe {
     private final Consumer<String> log;
     private final FreeformTask freeform;
     private final WeakHashMap<Object, OverviewSwipe> gestures = new WeakHashMap<>();
+    private final WeakHashMap<Object, FreeformTask.ClosingTask> closingTasks = new WeakHashMap<>();
     private final WeakHashMap<Object, FreeformTask.Request> handoffs = new WeakHashMap<>();
 
     private QuickstepProbe(Targets targets, FreeformTask freeform, Consumer<String> log) {
@@ -90,6 +93,7 @@ final class QuickstepProbe {
                 }));
             }
             if (freeform != null) {
+                probe.watchClosingTasks(module, loader, hooks);
                 FloatingNavigation.install(module, loader, freeform, log);
             }
             log.accept("QUICKSTEP_READY hooks=" + hooks.size() + " freeform=" + (freeform != null));
@@ -111,19 +115,68 @@ final class QuickstepProbe {
                 .intercept(hooker);
     }
 
+    private void watchClosingTasks(XposedModule module, ClassLoader loader, List<XposedInterface.HookHandle> hooks) {
+        try {
+            RecentsTransition transition = RecentsTransition.resolve(loader, targets.handler);
+            hooks.add(protect(module, transition.start, chain -> {
+                rememberClosingTask(chain.getThisObject(), transition, chain.getArg(1), chain.getArg(2));
+                return chain.proceed();
+            }));
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError | HookFailedError failure) {
+            log.accept("QUICKSTEP_TRANSITION_TARGET_UNAVAILABLE " + reason(failure));
+        }
+    }
+
+    private synchronized void rememberClosingTask(Object handler, RecentsTransition transition,
+            Object animationTargets, Object info) {
+        closingTasks.remove(handler);
+        if (expandedTaskId() <= 0) {
+            return;
+        }
+        try {
+            Context launcher = (Context) targets.context.get(handler);
+            var candidates = new HashSet<FreeformTask.ClosingTask>();
+            if (info != null) {
+                for (Object change : (List<?>) transition.changes.invoke(info)) {
+                    if ((Integer) transition.changeMode.invoke(change) == transition.toBack) {
+                        addClosingTask(candidates, transition.changeTask.invoke(change), launcher);
+                    }
+                }
+            } else if (animationTargets != null) {
+                // Legacy callbacks only carry RemoteAnimationTargets for the same animation.
+                for (Object app : (Object[]) transition.apps.get(animationTargets)) {
+                    if (app != null && transition.appMode.getInt(app) == transition.closing) {
+                        addClosingTask(candidates, transition.appTask.get(app), launcher);
+                    }
+                }
+            }
+            if (candidates.size() == 1) {
+                closingTasks.put(handler, candidates.iterator().next());
+                OverviewSwipe gesture = gestures.get(handler);
+                if (gesture != null) {
+                    acknowledgeIfReady(handler, gesture);
+                }
+            }
+        } catch (ReflectiveOperationException | RuntimeException failure) {
+            log.accept("QUICKSTEP_TRANSITION_TARGET_UNAVAILABLE " + reason(failure));
+        }
+    }
+
+    private void addClosingTask(Set<FreeformTask.ClosingTask> candidates, Object info, Context launcher)
+            throws ReflectiveOperationException {
+        FreeformTask.ClosingTask task = freeform.closingFullscreen(info, launcher);
+        if (task != null) {
+            candidates.add(task);
+        }
+    }
+
     private synchronized void observe(Object handler, float displacement) {
         try {
             int axis = targets.navigationAxis(handler);
             if (axis > 0) {
                 OverviewSwipe gesture = gestures.computeIfAbsent(handler, ignored -> new OverviewSwipe());
                 gesture.observe(-displacement, axis);
-                if (gesture.needsThresholdFeedback()
-                        && OverviewSwipe.creationTaskId(runningTaskIds(handler), expandedTaskId()) > 0) {
-                    gesture.requestThresholdFeedback();
-                    boolean hapticRequested = acknowledgeThreshold(handler);
-                    log.accept("QUICKSTEP_THRESHOLD" + gesture.diagnosticProgress()
-                            + " hapticRequested=" + hapticRequested);
-                }
+                acknowledgeIfReady(handler, gesture);
             } else {
                 gestures.remove(handler);
             }
@@ -134,8 +187,24 @@ final class QuickstepProbe {
         }
     }
 
+    private void acknowledgeIfReady(Object handler, OverviewSwipe gesture) throws ReflectiveOperationException {
+        if (!gesture.needsThresholdFeedback()) {
+            return;
+        }
+        int[] running = runningTaskIds(handler);
+        int expanded = expandedTaskId();
+        FreeformTask.ClosingTask closing = closingTasks.get(handler);
+        if (OverviewSwipe.creationTaskId(running, expanded) > 0
+                || (closing != null && closing.matches(running, expanded))) {
+            gesture.requestThresholdFeedback();
+            boolean hapticRequested = acknowledgeThreshold(handler);
+            log.accept("QUICKSTEP_THRESHOLD" + gesture.diagnosticProgress() + " hapticRequested=" + hapticRequested);
+        }
+    }
+
     private synchronized Object finish(Object handler, Object result) {
         OverviewSwipe gesture = gestures.remove(handler);
+        FreeformTask.ClosingTask closing = closingTasks.remove(handler);
         if (gesture == null || !(result instanceof Enum<?> endTarget)) {
             return result;
         }
@@ -148,7 +217,8 @@ final class QuickstepProbe {
         try {
             int[] runningTasks = runningTaskIds(handler);
             int expanded = expandedTaskId();
-            int taskId = OverviewSwipe.creationTaskId(runningTasks, expanded);
+            boolean fromTransition = closing != null && closing.matches(runningTasks, expanded);
+            int taskId = fromTransition ? closing.taskId() : OverviewSwipe.creationTaskId(runningTasks, expanded);
             if (taskId <= 0) {
                 log.accept("QUICKSTEP_RELEASE target=" + endTarget.name() + " result=TASK_COUNT"
                         + " running=" + Arrays.toString(runningTasks) + " expanded=" + expanded
@@ -156,9 +226,11 @@ final class QuickstepProbe {
                 return result;
             }
             log.accept("QUICKSTEP_CANDIDATE target=" + endTarget.name() + " task=" + taskId
+                    + (fromTransition ? " source=closing_transition" : "")
                     + gesture.diagnosticProgress());
             if (freeform != null && targets.finishHome.getDeclaringClass().isInstance(handler)) {
-                FreeformTask.Request request = freeform.prepare((Context) targets.context.get(handler), taskId);
+                FreeformTask.Request request = freeform.prepare((Context) targets.context.get(handler),
+                        taskId, fromTransition ? closing.token() : null);
                 if (request != null) {
                     handoffs.put(handler, request);
                     log.accept("FREEFORM_HANDOFF task=" + taskId);
@@ -203,6 +275,7 @@ final class QuickstepProbe {
 
     private synchronized void clear(Object handler) {
         gestures.remove(handler);
+        closingTasks.remove(handler);
         FreeformTask.Request request = handoffs.remove(handler);
         if (request != null) {
             freeform.abandon(request);
@@ -215,6 +288,22 @@ final class QuickstepProbe {
 
     private static String reason(Throwable failure) {
         return failure.getClass().getSimpleName() + ": " + failure.getMessage();
+    }
+
+    private record RecentsTransition(Method start, Method changes, Method changeMode, Method changeTask, int toBack,
+            Field apps, Field appMode, Field appTask, int closing) {
+        static RecentsTransition resolve(ClassLoader loader, Class<?> handler) throws ReflectiveOperationException {
+            Class<?> controller = Targets.load(loader, "com.android.quickstep.RecentsAnimationController");
+            Class<?> targets = Targets.load(loader, "com.android.quickstep.RecentsAnimationTargets");
+            Class<?> info = Targets.load(loader, "android.window.TransitionInfo");
+            Class<?> change = Targets.load(loader, "android.window.TransitionInfo$Change");
+            Class<?> app = Targets.load(loader, "android.view.RemoteAnimationTarget");
+            return new RecentsTransition(Targets.method(handler, "onRecentsAnimationStart", void.class,
+                    controller, targets, info), info.getMethod("getChanges"), change.getMethod("getMode"),
+                    change.getMethod("getTaskInfo"), android.view.WindowManager.class.getField("TRANSIT_TO_BACK").getInt(null),
+                    targets.getField("unfilteredApps"), app.getField("mode"), app.getField("taskInfo"),
+                    app.getField("MODE_CLOSING").getInt(null));
+        }
     }
 
     private record Targets(Class<?> handler, Method displacement, Method endTarget, Object homeTarget,

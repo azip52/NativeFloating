@@ -8,6 +8,21 @@ import static org.junit.Assert.assertTrue;
 
 public final class OverviewSwipeTest {
     @Test
+    public void staleExpandedOnlySnapshotUsesTheTaskLeavingFullscreenInThisGesture() {
+        assertTrue(OverviewSwipe.useClosingTask(new int[]{11}, 11, 11, 22));
+    }
+
+    @Test
+    public void transitionCannotOverrideNormalOrAmbiguousTargetsOrASwitchedFloat() {
+        assertFalse(OverviewSwipe.useClosingTask(new int[]{22}, 11, 11, 22));
+        assertFalse(OverviewSwipe.useClosingTask(new int[]{11, 22, 33}, 11, 11, 22));
+        assertFalse(OverviewSwipe.useClosingTask(new int[]{33}, 33, 11, 22));
+        assertFalse(OverviewSwipe.useClosingTask(new int[]{11}, 11, 11, -1));
+        assertFalse(OverviewSwipe.useClosingTask(new int[]{11}, 11, 11, 11));
+        assertFalse(OverviewSwipe.useClosingTask(new int[0], 11, 11, 22));
+    }
+
+    @Test
     public void fullScreenAppIsTheCandidateWithAnExistingFloatingTask() {
         assertEquals(22, OverviewSwipe.creationTaskId(new int[]{22}, 11));
         assertEquals(22, OverviewSwipe.creationTaskId(new int[]{11, 22}, 11));
