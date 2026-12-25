@@ -72,7 +72,7 @@
 ## 开发与诊断流程
 
 - 构建统一由 GitHub Actions 完成。工作流使用 Java 17，运行 `:app:testDebugUnitTest` 和 `:app:assembleDebug`，产物名为 `NativeFloating-debug`。`compileSdk`、`minSdk`、`targetSdk` 当前均为 36。钩子目前只在 Android 17 / API 37 的目标环境安装。[CI 配置](https://github.com/azip52/NativeFloating/blob/308111a58696b5d8444fd00a96169e8797f6cc65/.github/workflows/android.yml) · [回归测试目录](https://github.com/azip52/NativeFloating/tree/308111a58696b5d8444fd00a96169e8797f6cc65/app/src/test/java/io/github/azip52/nativefloating)
-- Windows 本机可用 PowerShell 7，本次开发用过本地 `127.0.0.1:7890` 代理访问 GitHub。部署前核对目标提交、Actions 运行、APK 的包名和版本。按当前测试流程先尝试标准覆盖安装。遇到调试证书变化，此测试设备此前采用只卸载并清装 NativeFloating 的方式，会清除模块数据。清装授权限于该测试环境。用户负责启用模块及重启。若当次只要求推送 APK 到 Download，就仅执行推送。
+- Windows 本机可用 PowerShell 7，本次开发用过本地 `127.0.0.1:7890` 代理访问 GitHub。部署前核对目标提交、Actions 运行、APK 的包名和版本。按测试流程标准覆盖安装。测试机已关闭相关安全配置，即使调试证书变化也可正常覆盖安装。用户负责启用模块及重启。
 - 模块包名为 `io.github.azip52.nativefloating`，作用域为 `system` 和 `com.google.android.apps.nexuslauncher`。查看启动日志中的 `VIEWPORT_SERVER_READY`、`QUICKSTEP_READY`、`FLOATING_NAVIGATION_READY`。若日志缓冲已滚动，先开实时日志，再做一次有时间标记的复现。[作用域](https://github.com/azip52/NativeFloating/blob/308111a58696b5d8444fd00a96169e8797f6cc65/app/src/main/resources/META-INF/xposed/scope.list)
 
 以下为 PowerShell 只读诊断命令。在已确认的测试机上运行。连接多台时给每条 adb 命令加 `-s <测试机序列号>`。
