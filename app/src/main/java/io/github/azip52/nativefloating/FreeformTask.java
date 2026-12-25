@@ -97,6 +97,8 @@ final class FreeformTask {
         boolean awaitVideoStop;
         long videoHandoffBy;
         long readyBy;
+        long recoverBy;
+        boolean recoveryExitAttempted;
         Rect visual;
     }
 
@@ -675,38 +677,63 @@ final class FreeformTask {
         }
         try {
             if (request.viewport.visual != null) {
+                Viewport viewport = request.viewport;
                 Rect safe = managed.controls.safeBounds();
-                Rect visual = request.viewport.visual;
+                Rect visual = viewport.visual;
+                Rect target = visual;
                 if (!safe.isEmpty() && !safe.contains(visual)) {
-                    Rect fitted = request.viewport.initialPlacement
+                    Rect fitted = viewport.initialPlacement
                             ? initialBounds(request) : fitBounds(request.originalBounds, visual, safe);
-                    if (!fitted.isEmpty() && !fitted.equals(visual)) {
-                        int result = viewportWire.send(ViewportWire.PRESENT, request.token, fitted, viewportOwner);
-                        if (result != ViewportWire.APPLIED) {
-                            if (!request.viewport.active && SystemClock.uptimeMillis() >= request.viewport.readyBy) {
-                                request.viewport.visual.set(fitted);
-                                fallbackViewport(request, task);
-                            }
-                            return;
-                        }
-                        managed.controls.hide();
-                        visual.set(fitted);
+                    if (!fitted.isEmpty()) {
+                        target = fitted;
                     }
                 }
-                if (!request.viewport.active) {
-                    int result = viewportWire.send(ViewportWire.PRESENT, request.token,
-                            request.viewport.visual, viewportOwner);
+                Rect actual = platform.bounds(task);
+                boolean sizeDrift = actual.width() != request.originalBounds.width()
+                        || actual.height() != request.originalBounds.height();
+                long now = SystemClock.uptimeMillis();
+                if (viewport.active && sizeDrift && viewport.recoverBy == 0) {
+                    viewport.recoverBy = now + CHANGE_TIMEOUT_MS;
+                    log.accept("VIEWPORT_SIZE_DRIFT task=" + request.taskId + " native=" + actual.toShortString()
+                            + " logical=" + request.originalBounds.toShortString() + " visual=" + visual.toShortString());
+                }
+                boolean recovering = viewport.recoverBy != 0;
+                if (!viewport.active || recovering || !target.equals(visual)) {
+                    if (viewport.recoveryExitAttempted && sizeDrift) {
+                        // A submitted exit normally reaches settleChange before this refresh.
+                        // If Shell refused it, hand the task back without an orphan overlay.
+                        releaseControls();
+                        stopViewport(request);
+                        clearAlwaysOnTop(task, request);
+                        log.accept("VIEWPORT_RECOVERY_RELEASED task=" + request.taskId);
+                        return;
+                    }
+                    int result = managed.controls.isAttached()
+                            ? viewportWire.send(ViewportWire.PRESENT, request.token, target, viewportOwner,
+                                    managed.controls.pose(target))
+                            : viewportWire.send(ViewportWire.PRESENT, request.token, target, viewportOwner);
                     if (result != ViewportWire.APPLIED) {
-                        if (SystemClock.uptimeMillis() >= request.viewport.readyBy) {
+                        if (recovering && now >= viewport.recoverBy && !viewport.recoveryExitAttempted) {
+                            viewport.recoveryExitAttempted = true;
+                            managed.controls.hide();
+                            Action exit = platform.isFocused.getBoolean(task) ? Action.MAXIMIZE : Action.CLOSE;
+                            boolean submitted = leaveWindow(request, exit, null);
+                            log.accept("VIEWPORT_RECOVERY_EXIT task=" + request.taskId + " submitted=" + submitted);
+                        } else if (!viewport.active && now >= viewport.readyBy) {
+                            visual.set(target);
                             fallbackViewport(request, task);
                         }
                         return;
                     }
-                    request.viewport.active = true;
-                    request.viewport.initialPlacement = false;
-                    log.accept("VIEWPORT_ATTACHED task=" + request.taskId
-                            + " logical=" + platform.bounds(task).toShortString()
-                            + " visual=" + request.viewport.visual.toShortString());
+                    if (!viewport.active || recovering) {
+                        log.accept((recovering ? "VIEWPORT_RECOVERED" : "VIEWPORT_ATTACHED") + " task=" + request.taskId
+                                + " visual=" + target.toShortString());
+                    }
+                    visual.set(target);
+                    viewport.active = true;
+                    viewport.initialPlacement = false;
+                    viewport.recoverBy = 0;
+                    viewport.recoveryExitAttempted = false;
                 }
                 if (managed.controls.isAttached()) {
                     return;
@@ -931,6 +958,8 @@ final class FreeformTask {
                 == ViewportWire.APPLIED) {
             request.viewport.visual = new Rect(visual);
             request.viewport.active = false;
+            request.viewport.recoverBy = 0;
+            request.viewport.recoveryExitAttempted = false;
             request.viewport.readyBy = SystemClock.uptimeMillis() + CHANGE_TIMEOUT_MS;
             log.accept("VIEWPORT_REQUEST task=" + request.taskId
                     + " logical=" + request.originalBounds.toShortString() + " visual=" + visual.toShortString());

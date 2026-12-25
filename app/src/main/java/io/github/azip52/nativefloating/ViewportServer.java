@@ -91,7 +91,7 @@ final class ViewportServer {
         final Object task;
         final ViewportLayout.Snapshot snapshot;
         final Rect visual = new Rect();
-        boolean repaired;
+        boolean repairRequested;
         boolean presented;
         long generation;
 
@@ -311,7 +311,7 @@ final class ViewportServer {
                 || !sameAspect(lease.logical(), visual)) {
             return false;
         }
-        lease.repaired = false;
+        lease.repairRequested = false;
         lease.presented = false;
         lease.generation++;
         lease.visual.set(visual);
@@ -345,12 +345,18 @@ final class ViewportServer {
             return ViewportWire.BUSY;
         }
         if (!usable(lease)) {
-            // Display rotation can replace the requested task bounds while leaving its mode intact.
-            if (lease.repaired || !taskDisplayArea.isInstance(getParent.invoke(lease.task))) {
+            if (!ownsFreeformTask(lease)) {
                 return ViewportWire.REJECTED;
             }
-            lease.repaired = true;
-            setTaskBounds.invoke(lease.task, new Rect(lease.logical()));
+            // Shell can resize the native task independently of our corner controls.
+            // Let its transition finish before restoring the captured logical size.
+            if (!lease.repairRequested && !nativeOwnsSurface(lease.task)) {
+                Rect current = (Rect) getBounds.invoke(lease.task);
+                Rect restored = new Rect(lease.logical());
+                restored.offsetTo(current.left, current.top);
+                setTaskBounds.invoke(lease.task, restored);
+                lease.repairRequested = true;
+            }
             return ViewportWire.BUSY;
         }
         Object taskSurface = getSurface.invoke(lease.task);
@@ -368,6 +374,7 @@ final class ViewportServer {
             apply.invoke(tx);
             lease.visual.set(visual);
             lease.presented = true;
+            lease.repairRequested = false;
             return ViewportWire.APPLIED;
         } finally {
             closeTransaction(tx);
@@ -410,9 +417,15 @@ final class ViewportServer {
                 && Math.abs(visual.height() - (double) visual.width() * logical.height() / logical.width()) <= 2;
     }
 
+    private boolean ownsFreeformTask(Lease lease) throws ReflectiveOperationException {
+        return taskDisplayArea.isInstance(getParent.invoke(lease.task))
+                && taskUser.getInt(lease.task) == 0
+                && (Integer) getDisplayId.invoke(getDisplayContent.invoke(lease.task)) == 0
+                && (Integer) getMode.invoke(lease.task) == FREEFORM;
+    }
+
     private boolean usable(Lease lease) throws ReflectiveOperationException {
-        if (!taskDisplayArea.isInstance(getParent.invoke(lease.task))
-                || (Integer) getMode.invoke(lease.task) != FREEFORM) {
+        if (!ownsFreeformTask(lease)) {
             return false;
         }
         Rect current = (Rect) getBounds.invoke(lease.task);
@@ -613,7 +626,7 @@ final class ViewportServer {
             }
             leases.remove(token);
             try {
-                if (usable(lease)) {
+                if (!lease.visual.isEmpty() && ownsFreeformTask(lease)) {
                     setAlwaysOnTop.invoke(lease.task, false);
                     setTaskBounds.invoke(lease.task, new Object[]{null});
                     setTaskMode.invoke(lease.task, FULLSCREEN);

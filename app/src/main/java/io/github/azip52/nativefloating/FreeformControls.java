@@ -23,7 +23,6 @@ import java.util.List;
 final class FreeformControls {
     static final String OVERLAY_PERMISSION = "android.permission.SYSTEM_APPLICATION_OVERLAY";
     static final String WINDOW_TITLE = "NativeFloating controls";
-    static final int HANDLE_OVERHANG_DP = 4;
     static final int CORNER_RADIUS_DP = 12;
     private static final int HANDLE_LENGTH_DP = 44;
     private static final int HANDLE_BACKGROUND_PX = 2;
@@ -78,7 +77,7 @@ final class FreeformControls {
     }
 
     static void reserveCornerSpace(Rect safe, float density) {
-        int overhang = Math.round(HANDLE_OVERHANG_DP * density);
+        int overhang = DragPlacement.cornerOverhang(density);
         safe.inset(overhang, 0, overhang, overhang);
     }
 
@@ -122,10 +121,10 @@ final class FreeformControls {
                 }
             }
             case LEFT, RIGHT -> {
-                int overhang = px(HANDLE_OVERHANG_DP);
-                x = item.part == Part.LEFT ? bounds.left - overhang
-                        : bounds.right + overhang - item.layout.width;
-                y = bounds.bottom + overhang - item.layout.height;
+                boolean left = item.part == Part.LEFT;
+                var target = DragPlacement.cornerTarget(left, left ? bounds.left : bounds.right, bounds.bottom, density);
+                x = target.x();
+                y = target.y();
             }
             default -> throw new IllegalStateException("Unknown window control");
         }
@@ -161,7 +160,7 @@ final class FreeformControls {
         Control(Context context, Part part, String label, Runnable action, DragTouch.Callbacks drag) {
             this.part = part;
             boolean corner = part == Part.LEFT || part == Part.RIGHT;
-            int size = px(corner ? 30 : 28);
+            int size = corner ? DragPlacement.cornerSize(density) : px(28);
             int width = part == Part.MOVE ? px(HANDLE_LENGTH_DP + 4) + 2 * HANDLE_BACKGROUND_PX : size;
             layout = new WindowManager.LayoutParams(width, size,
                     WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -276,16 +275,18 @@ final class FreeformControls {
 
         private void drawCorner(Canvas canvas) {
             if (part == Part.RIGHT) {
-                canvas.translate(30, 0);
+                canvas.translate(DragPlacement.CORNER_DRAW_DP, 0);
                 canvas.scale(-1, 1);
+            } else {
+                canvas.translate(DragPlacement.CORNER_PADDING_DP, 0);
             }
             paint.setStyle(Paint.Style.STROKE);
             paint.setColor(Color.WHITE);
             paint.setStrokeWidth(2.6f);
             paint.setStrokeCap(Paint.Cap.ROUND);
-            float center = CORNER_RADIUS_DP + HANDLE_OVERHANG_DP;
+            float center = CORNER_RADIUS_DP + DragPlacement.CORNER_OVERHANG_DP;
             float radius = CORNER_RADIUS_DP + 2;
-            float y = 30 - center;
+            float y = DragPlacement.CORNER_DRAW_DP - center;
             canvas.drawArc(center - radius, y - radius, center + radius, y + radius,
                     90, 90, false, paint);
             paint.setStyle(Paint.Style.FILL);

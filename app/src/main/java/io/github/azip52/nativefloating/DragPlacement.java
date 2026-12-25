@@ -2,6 +2,26 @@ package io.github.azip52.nativefloating;
 
 /** Clamp positions while keeping the object's original size. */
 final class DragPlacement {
+    static final int CORNER_DRAW_DP = 30;
+    static final int CORNER_OVERHANG_DP = 4;
+    static final int CORNER_PADDING_DP = 18;
+
+    static int cornerOverhang(float density) {
+        return Math.round(CORNER_OVERHANG_DP * density) + Math.round(CORNER_PADDING_DP * density);
+    }
+
+    static int cornerSize(float density) {
+        return Math.round(CORNER_DRAW_DP * density) + Math.round(CORNER_PADDING_DP * density);
+    }
+
+    record CornerTarget(int x, int y) {}
+
+    static CornerTarget cornerTarget(boolean left, int edge, int bottom, float density) {
+        int overhang = cornerOverhang(density);
+        int size = cornerSize(density);
+        return new CornerTarget(left ? edge - overhang : edge + overhang - size, bottom + overhang - size);
+    }
+
     private DragPlacement() {}
 
     static int clamp(int desired, int minimum, int maximum) {

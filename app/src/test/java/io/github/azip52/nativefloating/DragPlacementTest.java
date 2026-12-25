@@ -3,6 +3,7 @@ package io.github.azip52.nativefloating;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 public final class DragPlacementTest {
     @Test
@@ -29,6 +30,33 @@ public final class DragPlacementTest {
         assertEquals(605, DragPlacement.fittingWidth(605, 2404, 1080, 1080, 2020));
         assertEquals(494, DragPlacement.fittingWidth(800, 1080, 2404, 900, 1100));
         assertEquals(605, DragPlacement.fittingWidth(605, 2404, 1080, 900, 500));
+    }
+
+    @Test
+    public void rightCornerOwnsThePixelTouchThatPreviouslyReachedShell() {
+        float density = 390f / 160f;
+        var target = DragPlacement.cornerTarget(false, 694, 1617, density);
+        int size = DragPlacement.cornerSize(density);
+        assertTrue(697.9f >= target.x() && 697.9f < target.x() + size);
+        assertTrue(1628.6f >= target.y() && 1628.6f < target.y() + size);
+        // Padding grows toward the desktop. The inner edges stay at their old positions.
+        assertEquals(631, target.x());
+        assertEquals(1554, target.y());
+        var left = DragPlacement.cornerTarget(true, 215, 1617, density);
+        assertEquals(278, left.x() + size);
+        assertEquals(target.y(), left.y());
+    }
+
+    @Test
+    public void cornerAtTheSafeBoundaryEndsBeforeSystemNavigation() {
+        float density = 390f / 160f;
+        int margin = DragPlacement.cornerOverhang(density);
+        int size = DragPlacement.cornerSize(density);
+        var right = DragPlacement.cornerTarget(false, 1080 - margin, 2320 - margin, density);
+        var left = DragPlacement.cornerTarget(true, margin, 2320 - margin, density);
+        assertEquals(1080, right.x() + size);
+        assertEquals(2320, right.y() + size);
+        assertEquals(0, left.x());
     }
 
     @Test
