@@ -108,7 +108,7 @@ final class FreeformTask {
 
     private enum Drag { MOVE, LEFT, RIGHT }
 
-    private record Change(Action action, Docked source, Docked target, long expiresAt) {}
+    private record Change(Action action, Docked source, Docked target, long expiresAt, Runnable after) {}
 
     private static final class WindowDrag {
         final Request request;
@@ -364,30 +364,31 @@ final class FreeformTask {
         return sameTask(task, request) && platform.mode(task) == FREEFORM;
     }
 
-    boolean canRouteNavigation(Request request, OverviewSwipe.FloatingAction action) {
+    boolean canRouteNavigation(Request request) {
         return managed != null && managed.request == request && change == null
-                && (action != OverviewSwipe.FloatingAction.SHRINK
-                || request.viewport.active && managed.controls.isAttached());
+                && request.viewport.active && managed.controls.isAttached();
     }
 
-    void finishNavigation(Request request, OverviewSwipe.FloatingAction action) {
-        main.post(() -> {
-            if (!canRouteNavigation(request, action)) {
-                return;
-            }
-            if (action == OverviewSwipe.FloatingAction.DOCK) {
-                if (leaveWindow(request, Action.MINIMIZE, false)) {
-                    log.accept("FREEFORM_NAVIGATION_RECENTS task=" + request.taskId);
+    void finishNavigation(Request request, FloatingSwipe.Action action, Runnable showOverview) {
+        if (action == FloatingSwipe.Action.DOCK) {
+            if (leaveWindow(request, Action.MINIMIZE, () -> {
+                if (screenAllowsControls(request.launcher)) {
+                    showOverview.run();
                 }
-            } else if (action == OverviewSwipe.FloatingAction.SHRINK) {
+            })) {
+                log.accept("FREEFORM_NAVIGATION_RECENTS task=" + request.taskId);
+                main.post(refreshControls);
+            }
+        } else if (action == FloatingSwipe.Action.SHRINK) {
+            if (canRouteNavigation(request)) {
                 cancelMove();
                 shrinkForHome(request, SystemClock.uptimeMillis() + NAVIGATION_TIMEOUT_MS);
             }
-        });
+        }
     }
 
     private void shrinkForHome(Request request, long deadline) {
-        if (!canRouteNavigation(request, OverviewSwipe.FloatingAction.SHRINK) || windowDrag != null) {
+        if (!canRouteNavigation(request) || windowDrag != null) {
             return;
         }
         try {
@@ -790,10 +791,10 @@ final class FreeformTask {
     }
 
     private void leaveWindow(Request request, Action action) {
-        leaveWindow(request, action, true);
+        leaveWindow(request, action, null);
     }
 
-    private boolean leaveWindow(Request request, Action action, boolean requireVisible) {
+    private boolean leaveWindow(Request request, Action action, Runnable after) {
         if (managed == null || managed.request != request || change != null) {
             return false;
         }
@@ -802,13 +803,13 @@ final class FreeformTask {
             Object task = platform.find(tasks, request.taskId);
             if (!canOrganize(request.launcher) || !controlsAllowed(request, tasks)
                     || !isOwnedFreeform(task, request)
-                    || (requireVisible && !platform.isVisible.getBoolean(task))) {
+                    || !platform.isVisible.getBoolean(task)) {
                 return false;
             }
             Object transaction = platform.newTransaction.newInstance();
             var source = new Docked(request, visualBounds(request, task));
             setTaskMode(transaction, task, FULLSCREEN, null, action == Action.MAXIMIZE);
-            startChange(action, source, null, transaction);
+            startChange(action, source, null, transaction, after);
             return true;
         } catch (ReflectiveOperationException | RuntimeException failure) {
             log.accept("FREEFORM_" + action + "_FAILED task=" + request.taskId + " " + describe(failure));
@@ -847,17 +848,17 @@ final class FreeformTask {
                 return;
             }
             setFreeform(transaction, task, request, bounds);
-            startChange(Action.RESTORE, source, target, transaction);
+            startChange(Action.RESTORE, source, target, transaction, null);
         } catch (ReflectiveOperationException | RuntimeException failure) {
             log.accept("FREEFORM_RESTORE_FAILED task=" + taskId + " " + describe(failure));
         }
     }
 
-    private void startChange(Action action, Docked source, Docked target, Object transaction)
+    private void startChange(Action action, Docked source, Docked target, Object transaction, Runnable after)
             throws ReflectiveOperationException {
         submit(transaction);
         cancelMove();
-        change = new Change(action, source, target, SystemClock.uptimeMillis() + CHANGE_TIMEOUT_MS);
+        change = new Change(action, source, target, SystemClock.uptimeMillis() + CHANGE_TIMEOUT_MS, after);
         int taskId = target == null ? source.request.taskId : target.request.taskId;
         log.accept("FREEFORM_" + action + "_REQUEST task=" + taskId);
     }
@@ -893,6 +894,9 @@ final class FreeformTask {
                 case CLOSE -> "FREEFORM_CLOSED task=" + source.request.taskId;
                 case RESTORE -> "FREEFORM_RESTORED task=" + target.request.taskId;
             });
+            if (pending.after != null) {
+                main.post(pending.after);
+            }
             return true;
         }
         if (SystemClock.uptimeMillis() < pending.expiresAt) {
@@ -912,7 +916,7 @@ final class FreeformTask {
             if (!bounds.isEmpty()) {
                 setFreeform(rollback, oldTask, source.request, bounds);
                 docked.put(source.request.taskId, source);
-                startChange(Action.RESTORE, null, source, rollback);
+                startChange(Action.RESTORE, null, source, rollback, null);
                 return false;
             }
             docked.put(source.request.taskId, source);

@@ -63,13 +63,4 @@ public final class OverviewSwipeTest {
         assertEquals(OverviewSwipe.Result.CANDIDATE, swipe.classify("RECENTS"));
     }
 
-    @Test
-    public void floatingNavigationUsesNativeEndTargetsWithoutTheCreationThreshold() {
-        assertEquals(OverviewSwipe.FloatingAction.SHRINK, OverviewSwipe.floatingAction("HOME", true));
-        assertEquals(OverviewSwipe.FloatingAction.DOCK, OverviewSwipe.floatingAction("RECENTS", true));
-        assertEquals(OverviewSwipe.FloatingAction.NATIVE, OverviewSwipe.floatingAction("NEW_TASK", true));
-        assertEquals(OverviewSwipe.FloatingAction.NATIVE, OverviewSwipe.floatingAction("LAST_TASK", true));
-        assertEquals(OverviewSwipe.FloatingAction.NATIVE, OverviewSwipe.floatingAction("HOME", false));
-        assertEquals(OverviewSwipe.FloatingAction.NATIVE, OverviewSwipe.floatingAction("RECENTS", false));
-    }
 }

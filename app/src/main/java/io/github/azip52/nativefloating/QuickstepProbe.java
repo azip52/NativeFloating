@@ -21,7 +21,7 @@ import java.util.List;
 import java.util.WeakHashMap;
 import java.util.function.Consumer;
 
-/** Integrates NativeFloating with the native Quickstep gesture and its completion callbacks. */
+/** Routes a qualifying Quickstep gesture into native freeform after the Home animation. */
 final class QuickstepProbe {
     private static final VibrationEffect THRESHOLD_PULSE =
             VibrationEffect.createOneShot(30, VibrationEffect.DEFAULT_AMPLITUDE);
@@ -31,15 +31,8 @@ final class QuickstepProbe {
     private final Targets targets;
     private final Consumer<String> log;
     private final FreeformTask freeform;
-    private final WeakHashMap<Object, Gesture> gestures = new WeakHashMap<>();
+    private final WeakHashMap<Object, OverviewSwipe> gestures = new WeakHashMap<>();
     private final WeakHashMap<Object, FreeformTask.Request> handoffs = new WeakHashMap<>();
-    private final WeakHashMap<Object, Navigation> navigation = new WeakHashMap<>();
-    private boolean routesHome;
-    private boolean routesRecents;
-
-    private record Gesture(OverviewSwipe swipe, FreeformTask.Request floating) {}
-
-    private record Navigation(OverviewSwipe.FloatingAction action, FreeformTask.Request floating) {}
 
     private QuickstepProbe(Targets targets, FreeformTask freeform, Consumer<String> log) {
         this.targets = targets;
@@ -94,27 +87,9 @@ final class QuickstepProbe {
                         probe.freeform.launchAfterHome(request);
                     }});
                 }));
-                try {
-                    if (targets.gestureStarted != null) {
-                        hooks.add(protect(module, targets.gestureStarted, chain -> {
-                            probe.beginGesture(chain.getThisObject());
-                            return chain.proceed();
-                        }));
-                    }
-                    if (targets.resumeLastTask != null && targets.lastTaskTarget != null) {
-                        hooks.add(probe.finishNavigation(module, targets.resumeLastTask,
-                                OverviewSwipe.FloatingAction.SHRINK));
-                        probe.routesHome = true;
-                    }
-                    if (targets.finishRecents != null) {
-                        hooks.add(probe.finishNavigation(module, targets.finishRecents,
-                                OverviewSwipe.FloatingAction.DOCK));
-                        probe.routesRecents = true;
-                    }
-                } catch (RuntimeException | LinkageError | HookFailedError failure) {
-                    log.accept("FREEFORM_NAVIGATION_PARTIAL " + reason(failure));
-                }
-                log.accept("FREEFORM_NAVIGATION_READY home=" + probe.routesHome + " recents=" + probe.routesRecents);
+            }
+            if (freeform != null) {
+                FloatingNavigation.install(module, loader, freeform, log);
             }
             log.accept("QUICKSTEP_READY hooks=" + hooks.size() + " freeform=" + (freeform != null));
         } catch (ReflectiveOperationException | RuntimeException | LinkageError | HookFailedError failure) {
@@ -129,27 +104,6 @@ final class QuickstepProbe {
         }
     }
 
-    private XposedInterface.HookHandle finishNavigation(XposedModule module, Method method,
-            OverviewSwipe.FloatingAction action) {
-        return protect(module, method, chain -> {
-            Navigation pending = takeNavigation(chain.getThisObject(), action);
-            Object result = chain.proceed();
-            if (pending != null) {
-                freeform.finishNavigation(pending.floating, action);
-            }
-            return result;
-        });
-    }
-
-    private synchronized void beginGesture(Object handler) {
-        gestures.computeIfAbsent(handler, ignored -> newGesture());
-    }
-
-    private Gesture newGesture() {
-        FreeformTask.Request source = freeform == null ? null : freeform.focusedWindow();
-        return new Gesture(new OverviewSwipe(), source);
-    }
-
     private static XposedInterface.HookHandle protect(XposedModule module, Method method,
             XposedInterface.Hooker hooker) {
         return module.hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
@@ -160,10 +114,9 @@ final class QuickstepProbe {
         try {
             int axis = targets.navigationAxis(handler);
             if (axis > 0) {
-                Gesture tracked = gestures.computeIfAbsent(handler, ignored -> newGesture());
-                OverviewSwipe gesture = tracked.swipe;
+                OverviewSwipe gesture = gestures.computeIfAbsent(handler, ignored -> new OverviewSwipe());
                 gesture.observe(-displacement, axis);
-                if (tracked.floating == null && gesture.needsThresholdFeedback() && singleRunningTaskId(handler) > 0) {
+                if (gesture.needsThresholdFeedback() && singleRunningTaskId(handler) > 0) {
                     gesture.requestThresholdFeedback();
                     boolean hapticRequested = acknowledgeThreshold(handler);
                     log.accept("QUICKSTEP_THRESHOLD" + gesture.diagnosticProgress()
@@ -180,13 +133,9 @@ final class QuickstepProbe {
     }
 
     private synchronized Object finish(Object handler, Object result) {
-        Gesture tracked = gestures.remove(handler);
-        if (tracked == null || !(result instanceof Enum<?> endTarget)) {
+        OverviewSwipe gesture = gestures.remove(handler);
+        if (gesture == null || !(result instanceof Enum<?> endTarget)) {
             return result;
-        }
-        OverviewSwipe gesture = tracked.swipe;
-        if (tracked.floating != null) {
-            return routeFloating(handler, endTarget, tracked.floating);
         }
         OverviewSwipe.Result selection = gesture.classify(endTarget.name());
         if (selection != OverviewSwipe.Result.CANDIDATE) {
@@ -215,25 +164,6 @@ final class QuickstepProbe {
             log.accept("QUICKSTEP_RELEASE_UNAVAILABLE " + reason(failure));
         }
         return result;
-    }
-
-    private Object routeFloating(Object handler, Enum<?> endTarget, FreeformTask.Request source) {
-        var action = OverviewSwipe.floatingAction(endTarget.name(), true);
-        try {
-            boolean enabled = switch (action) {
-                case SHRINK -> routesHome && singleRunningTaskId(handler) > 0;
-                case DOCK -> routesRecents;
-                case NATIVE -> false;
-            };
-            if (enabled && freeform.canRouteNavigation(source, action)) {
-                navigation.put(handler, new Navigation(action, source));
-                log.accept("FREEFORM_NAVIGATION_CAPTURED task=" + source.taskId() + " action=" + action);
-                return action == OverviewSwipe.FloatingAction.SHRINK ? targets.lastTaskTarget : endTarget;
-            }
-        } catch (ReflectiveOperationException | RuntimeException failure) {
-            log.accept("FREEFORM_NAVIGATION_UNAVAILABLE " + reason(failure));
-        }
-        return endTarget;
     }
 
     private int singleRunningTaskId(Object handler) throws ReflectiveOperationException {
@@ -267,16 +197,10 @@ final class QuickstepProbe {
 
     private synchronized void clear(Object handler) {
         gestures.remove(handler);
-        navigation.remove(handler);
         FreeformTask.Request request = handoffs.remove(handler);
         if (request != null) {
             freeform.abandon(request);
         }
-    }
-
-    private synchronized Navigation takeNavigation(Object handler, OverviewSwipe.FloatingAction action) {
-        Navigation pending = navigation.get(handler);
-        return pending != null && pending.action == action ? navigation.remove(handler) : null;
     }
 
     private synchronized FreeformTask.Request takeHandoff(Object handler) {
@@ -288,8 +212,7 @@ final class QuickstepProbe {
     }
 
     private record Targets(Class<?> handler, Method displacement, Method endTarget, Object homeTarget,
-            Object lastTaskTarget, Method finishHome, Method resumeLastTask, Method finishRecents,
-            Method gestureStarted, Method cancel,
+            Method finishHome, Method cancel,
             Method invalidate, Field context, Field gestureState,
             Method runningTasks, Field deviceState, Method navBarPosition, Method leftEdge,
             Method rightEdge, Constructor<?> displayInfo, Method readDisplayInfo, Field logicalWidth,
@@ -309,22 +232,17 @@ final class QuickstepProbe {
 
             Method endTarget = findEndTarget(handler, gestureEndTarget);
             Object homeTarget = null;
-            Object lastTaskTarget = null;
             for (Object target : gestureEndTarget.getEnumConstants()) {
                 if (((Enum<?>) target).name().equals("HOME")) {
                     homeTarget = target;
-                } else if (((Enum<?>) target).name().equals("LAST_TASK")) {
-                    lastTaskTarget = target;
+                    break;
                 }
             }
             Method finishHome = homeTarget == null ? null : findHomeFinish(loader, handler);
             Constructor<?> infoConstructor = info.getDeclaredConstructor();
             infoConstructor.setAccessible(true);
             return new Targets(handler, method(logic, "updateDisplacement", void.class, float.class),
-                    endTarget, homeTarget, lastTaskTarget, finishHome,
-                    optionalMethod(handler, "resumeLastTask"), optionalMethod(handler, "finishCurrentTransitionToRecents"),
-                    optionalMethod(handler, "onGestureStarted", boolean.class),
-                    method(handler, "onGestureCancelled", void.class),
+                    endTarget, homeTarget, finishHome, method(handler, "onGestureCancelled", void.class),
                     method(handler, "invalidateHandler", void.class), field(logic, "mContext", Context.class),
                     field(logic, "mGestureState", gesture),
                     method(gesture, "getRunningTaskIds", int[].class, boolean.class),
@@ -332,14 +250,6 @@ final class QuickstepProbe {
                     method(bar, "isLeftEdge", boolean.class), method(bar, "isRightEdge", boolean.class),
                     infoConstructor, method(Display.class, "getDisplayInfo", boolean.class, info),
                     field(info, "logicalWidth", int.class), field(info, "logicalHeight", int.class));
-        }
-
-        private static Method optionalMethod(Class<?> owner, String name, Class<?>... args) {
-            try {
-                return method(owner, name, void.class, args);
-            } catch (NoSuchMethodException unavailable) {
-                return null;
-            }
         }
 
         private static Method findHomeFinish(ClassLoader loader, Class<?> handler) {

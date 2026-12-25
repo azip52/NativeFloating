@@ -8,10 +8,6 @@ final class OverviewSwipe {
         NATIVE_TARGET, BELOW_THRESHOLD, CANDIDATE
     }
 
-    enum FloatingAction {
-        NATIVE, SHRINK, DOCK
-    }
-
     // Starting at the bottom, two thirds of the navigation axis lands near the upper third.
     private static final float THRESHOLD = 2f / 3f;
 
@@ -31,17 +27,6 @@ final class OverviewSwipe {
             return Result.NATIVE_TARGET;
         }
         return distanceResult();
-    }
-
-    static FloatingAction floatingAction(String nativeEndTarget, boolean floatingFocused) {
-        if (!floatingFocused) {
-            return FloatingAction.NATIVE;
-        }
-        return switch (nativeEndTarget) {
-            case "HOME" -> FloatingAction.SHRINK;
-            case "RECENTS" -> FloatingAction.DOCK;
-            default -> FloatingAction.NATIVE;
-        };
     }
 
     boolean needsThresholdFeedback() {
