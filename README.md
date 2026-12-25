@@ -1,12 +1,14 @@
 # NativeFloating
 
-继续开发请先阅读[开发交接](HANDOFF.md)，其中记录了版本验收状态、关键故障和下一轮真机测试步骤。
-
 NativeFloating 是一个面向类原生 Android 的浮窗模块。用户从前台应用连续上滑，将当前任务切换到浮窗。浮窗支持移动、等比缩放、最小化到侧边、恢复全屏和退到后台。
 
 项目处于早期开发。首版以 Pixel 11 Pro XL 上的 Android 17（API 37）、手势导航和 Root + LSPosed 为开发及验收目标。
 
-`0.1` 是浮窗核心功能的阶段验收版本。应用画面保持原有逻辑尺寸，浮窗支持等比缩放、拖动、侧边收起与恢复、全屏和关闭。VLC 与 YouTube 已通过 Pixel 11 Pro XL 上的真机测试。`0.2-dev.2` 调整浮窗主页和最近任务的识别时机，避免上滑误触发 Pixel 的画圈搜索。返回沿用 Android 的原生焦点路由。
+## 当前开发状态
+
+Git 标签 `1.0` 记录了已阶段验收的基线。后续开发在 `fix/float-swap-and-control-layout` 分支上进行，当前应用为 **`1.0-dev.4`（版本码 25）**。GitHub Actions 已通过单元测试并生成 APK，已覆盖安装到 Pixel 11 Pro XL 并发出重启命令。[当前代码](https://github.com/azip52/NativeFloating/tree/1.0-dev.4) · [构建产物](https://github.com/azip52/NativeFloating/actions/runs/51772467620)
+
+真机已验证横屏 VLC 首次长上滑时收起原有信息浮窗，以及窄窗顶栏随宽度隐藏和恢复。新版为解决运动中阴影短暂脱离的问题，将整窗投影移到任务表面。**新版阴影的真机逐帧验收仍待完成**。接手时从这项测试继续。[开发交接](HANDOFF.md#接手后的第一项测试)
 
 ## 唯一触发入口
 
@@ -68,9 +70,9 @@ NativeFloating 是一个面向类原生 Android 的浮窗模块。用户从前�
 
 ## 构建与真机测试
 
-所有编译与打包由 GitHub Actions 完成。首版计划在 Actions 运行 Gradle 的 `:app:assembleDebug`，将使用 Android 构建工具默认调试签名的 APK 上传为工作流产物。测试版本沿用同一个 `applicationId`，各次调试签名以构建产物为准。
+GitHub Actions 使用 Java 17 运行 `:app:testDebugUnitTest` 和 `:app:assembleDebug`，上传名为 `NativeFloating-debug` 的调试 APK 产物。测试版本沿用同一个 `applicationId`，各次调试签名以构建产物为准。[构建工作流](.github/workflows/android.yml)
 
-每次 GitHub Actions 构建成功后，从对应运行下载 APK，使用 ADB 的常规安装流程部署到 Pixel 11 Pro XL，并核对安装回执。设备拒绝安装时记录原因。安装完成后，由用户手动在 Xposed 中启用模块、重启测试机并测试。本机通过 PowerShell 7 和 ADB 执行这些操作。
+每次 GitHub Actions 构建成功后，从对应运行下载 APK，用 ADB 覆盖安装到 Pixel 11 Pro XL。安装成功后核对应用版本，自动重启测试机，并在对话中提示用户解锁。设备重新连上 ADB 后，等到系统启动完成、用户已解锁且锁屏已解除，再检查模块加载日志并继续真机测试。设备拒绝安装时记录原因。
 
 包名为 `io.github.azip52.nativefloating`。在 Xposed 中同时勾选 Pixel Launcher 和系统框架（System Framework），启用并重启后，从支持多窗口的普通全屏应用做一次长上滑，然后依次验证最小化、侧边恢复、点击另一应用图标进行交换，以及关闭后从最近任务返回。可通过 `adb logcat -d -s NativeFloating` 查看 `FREEFORM_ENTERED`、`FREEFORM_MINIMIZED`、`FREEFORM_RESTORED`、`FREEFORM_CLOSED` 和 `FREEFORM_MAXIMIZED` 的任务 ID。普通回桌面和普通进入最近任务保持系统行为。
 
