@@ -43,6 +43,7 @@ final class FreeformTask {
     private static final long VERIFY_DELAY_MS = 250;
     private static final long CONTROL_REFRESH_MS = 250;
     private static final long MOVE_INTERVAL_MS = 32;
+    private static final long NAVIGATION_TIMEOUT_MS = 1_000;
     private static final long VIDEO_HANDOFF_TIMEOUT_MS = 1_200;
     private static final long VIDEO_HANDOFF_POLL_MS = 50;
     private static final long CHANGE_TIMEOUT_MS = 2_000;
@@ -309,6 +310,7 @@ final class FreeformTask {
         releaseControls();
         try {
             managed = new Managed(request, new FreeformControls(request.launcher,
+                    () -> focusWindow(request),
                     () -> leaveWindow(request, Action.MAXIMIZE),
                     () -> leaveWindow(request, Action.MINIMIZE),
                     () -> leaveWindow(request, Action.CLOSE),
@@ -320,6 +322,103 @@ final class FreeformTask {
             releaseControls();
             clearAlwaysOnTop(task, request);
             log.accept("FREEFORM_CONTROLS_FAILED task=" + request.taskId + " " + describe(failure));
+        }
+    }
+
+    Request focusedWindow() {
+        if (managed == null || change != null) {
+            return null;
+        }
+        Request request = managed.request;
+        try {
+            List<?> tasks = platform.tasks();
+            Object task = platform.find(tasks, request.taskId);
+            if (isOwnedFreeform(task, request) && platform.isVisible.getBoolean(task)
+                    && platform.isFocused.getBoolean(task) && controlsAllowed(request, tasks)) {
+                return request;
+            }
+        } catch (ReflectiveOperationException | RuntimeException failure) {
+            log.accept("FREEFORM_NAVIGATION_FOCUS_FAILED " + describe(failure));
+        }
+        return null;
+    }
+
+    private void focusWindow(Request request) {
+        try {
+            if (managed == null || managed.request != request || change != null
+                    || !canOrganize(request.launcher)) {
+                return;
+            }
+            List<?> tasks = platform.tasks();
+            Object task = platform.find(tasks, request.taskId);
+            if (isOwnedFreeform(task, request) && platform.isVisible.getBoolean(task)
+                    && !platform.isFocused.getBoolean(task) && controlsAllowed(request, tasks)) {
+                platform.setFocusedTask.invoke(platform.service(), request.taskId);
+            }
+        } catch (ReflectiveOperationException | RuntimeException failure) {
+            log.accept("FREEFORM_CONTROL_FOCUS_FAILED task=" + request.taskId + " " + describe(failure));
+        }
+    }
+
+    private boolean isOwnedFreeform(Object task, Request request) throws ReflectiveOperationException {
+        return sameTask(task, request) && platform.mode(task) == FREEFORM;
+    }
+
+    boolean canRouteNavigation(Request request, OverviewSwipe.FloatingAction action) {
+        return managed != null && managed.request == request && change == null
+                && (action != OverviewSwipe.FloatingAction.SHRINK
+                || request.viewport.active && managed.controls.isAttached());
+    }
+
+    void finishNavigation(Request request, OverviewSwipe.FloatingAction action) {
+        main.post(() -> {
+            if (!canRouteNavigation(request, action)) {
+                return;
+            }
+            if (action == OverviewSwipe.FloatingAction.DOCK) {
+                if (leaveWindow(request, Action.MINIMIZE, false)) {
+                    log.accept("FREEFORM_NAVIGATION_RECENTS task=" + request.taskId);
+                }
+            } else if (action == OverviewSwipe.FloatingAction.SHRINK) {
+                cancelMove();
+                shrinkForHome(request, SystemClock.uptimeMillis() + NAVIGATION_TIMEOUT_MS);
+            }
+        });
+    }
+
+    private void shrinkForHome(Request request, long deadline) {
+        if (!canRouteNavigation(request, OverviewSwipe.FloatingAction.SHRINK) || windowDrag != null) {
+            return;
+        }
+        try {
+            List<?> tasks = platform.tasks();
+            Object task = platform.find(tasks, request.taskId);
+            if (!isOwnedFreeform(task, request) || !platform.isVisible.getBoolean(task)
+                    || !controlsAllowed(request, tasks)) {
+                return;
+            }
+            Rect display = new Rect();
+            Rect safe = placementBounds(request, display);
+            if (safe.isEmpty()) {
+                return;
+            }
+            Rect logical = request.originalBounds;
+            int width = DragPlacement.fittingWidth(Math.round(display.width() * 0.28f),
+                    logical.width(), logical.height(), safe.width(), safe.height());
+            int height = Math.round((float) width * logical.height() / logical.width());
+            Rect bounds = new Rect(safe.right - width, safe.top, safe.right, safe.top + height);
+            int result = viewportWire.send(ViewportWire.PRESENT, request.token, bounds, viewportOwner,
+                    managed.controls.pose(bounds));
+            if (result == ViewportWire.APPLIED) {
+                request.viewport.visual.set(bounds);
+                log.accept("FREEFORM_NAVIGATION_HOME task=" + request.taskId + " bounds=" + bounds.toShortString());
+            } else if (result == ViewportWire.BUSY && SystemClock.uptimeMillis() < deadline) {
+                main.postDelayed(() -> shrinkForHome(request, deadline), MOVE_INTERVAL_MS);
+            } else {
+                log.accept("FREEFORM_NAVIGATION_HOME_REJECTED task=" + request.taskId + " status=" + result);
+            }
+        } catch (ReflectiveOperationException | RuntimeException failure) {
+            log.accept("FREEFORM_NAVIGATION_HOME_FAILED task=" + request.taskId + " " + describe(failure));
         }
     }
 
@@ -691,23 +790,29 @@ final class FreeformTask {
     }
 
     private void leaveWindow(Request request, Action action) {
+        leaveWindow(request, action, true);
+    }
+
+    private boolean leaveWindow(Request request, Action action, boolean requireVisible) {
         if (managed == null || managed.request != request || change != null) {
-            return;
+            return false;
         }
         try {
             List<?> tasks = platform.tasks();
             Object task = platform.find(tasks, request.taskId);
             if (!canOrganize(request.launcher) || !controlsAllowed(request, tasks)
-                    || !sameTask(task, request) || platform.mode(task) != FREEFORM
-                    || !platform.isVisible.getBoolean(task)) {
-                return;
+                    || !isOwnedFreeform(task, request)
+                    || (requireVisible && !platform.isVisible.getBoolean(task))) {
+                return false;
             }
             Object transaction = platform.newTransaction.newInstance();
             var source = new Docked(request, visualBounds(request, task));
             setTaskMode(transaction, task, FULLSCREEN, null, action == Action.MAXIMIZE);
             startChange(action, source, null, transaction);
+            return true;
         } catch (ReflectiveOperationException | RuntimeException failure) {
             log.accept("FREEFORM_" + action + "_FAILED task=" + request.taskId + " " + describe(failure));
+            return false;
         }
     }
 
@@ -1014,7 +1119,7 @@ final class FreeformTask {
         return cause.getClass().getSimpleName() + ": " + cause.getMessage();
     }
 
-    private record Platform(Method getService, Method getTasks, Method isInLockTaskMode,
+    private record Platform(Method getService, Method getTasks, Method isInLockTaskMode, Method setFocusedTask,
             Field taskId, Field token, Field displayId, Field userId, Field topActivity,
             Field isRunning, Field isResizeable, Field supportsMultiWindow, Field isFocused, Field isVisible,
             Field configuration, Field windowConfiguration, Method getWindowingMode, Method getActivityType,
@@ -1033,7 +1138,8 @@ final class FreeformTask {
             Class<?> organizer = Class.forName("android.window.WindowOrganizer", false, loader);
             return new Platform(taskManager.getMethod("getService"),
                     service.getMethod("getTasks", int.class, boolean.class, boolean.class, int.class),
-                    service.getMethod("isInLockTaskMode"), task.getField("taskId"), task.getField("token"),
+                    service.getMethod("isInLockTaskMode"), service.getMethod("setFocusedTask", int.class),
+                    task.getField("taskId"), task.getField("token"),
                     task.getField("displayId"), task.getField("userId"), task.getField("topActivity"),
                     task.getField("isRunning"), task.getField("isResizeable"), task.getField("supportsMultiWindow"),
                     task.getField("isFocused"), task.getField("isVisible"),

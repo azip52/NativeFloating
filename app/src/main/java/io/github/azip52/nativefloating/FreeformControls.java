@@ -10,6 +10,7 @@ import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
 import android.view.Display;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowManager;
@@ -35,7 +36,7 @@ final class FreeformControls {
     private final Rect lastBounds = new Rect();
     private boolean attached;
 
-    FreeformControls(Context launcher, Runnable maximize, Runnable minimize, Runnable close,
+    FreeformControls(Context launcher, Runnable focus, Runnable maximize, Runnable minimize, Runnable close,
             DragTouch.Callbacks move, DragTouch.Callbacks resizeLeft, DragTouch.Callbacks resizeRight) {
         DisplayManager displays = launcher.getSystemService(DisplayManager.class);
         Display display = displays == null ? null : displays.getDisplay(Display.DEFAULT_DISPLAY);
@@ -49,11 +50,11 @@ final class FreeformControls {
         resizeEnabled = resizeLeft != null && resizeRight != null;
         items.add(new Control(context, Part.MAXIMIZE, "恢复全屏", maximize, null));
         items.add(new Control(context, Part.MINIMIZE, "收起浮窗", minimize, null));
-        items.add(new Control(context, Part.MOVE, "移动浮窗", null, move));
+        items.add(new Control(context, Part.MOVE, "移动浮窗", focus, move));
         items.add(new Control(context, Part.CLOSE, "关闭浮窗", close, null));
         if (resizeEnabled) {
-            items.add(new Control(context, Part.LEFT, "从左下角缩放浮窗", null, resizeLeft));
-            items.add(new Control(context, Part.RIGHT, "从右下角缩放浮窗", null, resizeRight));
+            items.add(new Control(context, Part.LEFT, "从左下角缩放浮窗", focus, resizeLeft));
+            items.add(new Control(context, Part.RIGHT, "从右下角缩放浮窗", focus, resizeRight));
         }
     }
 
@@ -157,7 +158,7 @@ final class FreeformControls {
         final WindowManager.LayoutParams layout;
         boolean shown;
 
-        Control(Context context, Part part, String label, Runnable click, DragTouch.Callbacks drag) {
+        Control(Context context, Part part, String label, Runnable action, DragTouch.Callbacks drag) {
             this.part = part;
             boolean corner = part == Part.LEFT || part == Part.RIGHT;
             int size = px(corner ? 30 : 28);
@@ -174,12 +175,16 @@ final class FreeformControls {
 
             view = new ControlView(context, part);
             view.setContentDescription(label);
-            if (click != null) {
-                view.setOnClickListener(ignored -> click.run());
-            }
             touch = drag == null ? null : new DragTouch(view, drag);
             if (touch != null) {
-                view.setOnTouchListener(touch);
+                view.setOnTouchListener((target, event) -> {
+                    if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                        action.run();
+                    }
+                    return touch.onTouch(target, event);
+                });
+            } else {
+                view.setOnClickListener(ignored -> action.run());
             }
         }
 
