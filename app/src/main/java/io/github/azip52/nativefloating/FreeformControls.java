@@ -8,7 +8,6 @@ import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
-import android.hardware.input.InputManager;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -24,8 +23,8 @@ import java.util.List;
 final class FreeformControls {
     static final String OVERLAY_PERMISSION = "android.permission.SYSTEM_APPLICATION_OVERLAY";
     static final String WINDOW_TITLE = "NativeFloating controls";
-    static final String SHADOW_TITLE = "NativeFloating shadow";
     static final int CORNER_RADIUS_DP = 12;
+    private static final float ARC_STROKE_DP = 2.6f;
     private static final int HANDLE_LENGTH_DP = 44;
     private static final int HANDLE_BACKGROUND_PX = 2;
     private static final int SAFE_INSETS = WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()
@@ -50,7 +49,6 @@ final class FreeformControls {
         windows = context.getSystemService(WindowManager.class);
         density = context.getResources().getDisplayMetrics().density;
         handleWidth = px(HANDLE_LENGTH_DP + 4) + 2 * HANDLE_BACKGROUND_PX;
-        items.add(new Control(context, Part.SHADOW, null, null, null));
         items.add(new Control(context, Part.MAXIMIZE, "恢复全屏", maximize, null));
         items.add(new Control(context, Part.MINIMIZE, "收起浮窗", minimize, null));
         items.add(new Control(context, Part.MOVE, "移动浮窗", focus, move));
@@ -122,12 +120,8 @@ final class FreeformControls {
         for (Control item : items) {
             if (!item.visibleAt(offset)) {
                 item.hide();
-            } else if (settle || !item.shown || item.part == Part.SHADOW) {
-                Rect target = frame(item, bounds, offset);
-                if (settle || !item.shown || item.layout.width != target.width()
-                        || item.layout.height != target.height()) {
-                    item.show(target);
-                }
+            } else if (settle || !item.shown) {
+                item.show(frame(item, bounds, offset));
             }
         }
     }
@@ -143,11 +137,6 @@ final class FreeformControls {
             case MINIMIZE -> x = bounds.left + margin + button + gap;
             case CLOSE -> x = bounds.right - margin - button;
             case MOVE -> x = bounds.left + offset;
-            case SHADOW -> {
-                Rect shadow = new Rect(bounds);
-                shadow.inset(-item.shadowPadding, -item.shadowPadding);
-                return shadow;
-            }
             case LEFT, RIGHT -> {
                 boolean left = item.part == Part.LEFT;
                 var target = DragPlacement.cornerTarget(left, left ? bounds.left : bounds.right, bounds.bottom, density);
@@ -176,14 +165,13 @@ final class FreeformControls {
         lastBounds.setEmpty();
     }
 
-    private enum Part { SHADOW, MAXIMIZE, MINIMIZE, MOVE, CLOSE, LEFT, RIGHT }
+    private enum Part { MAXIMIZE, MINIMIZE, MOVE, CLOSE, LEFT, RIGHT }
 
     private final class Control {
         final Part part;
         final View view;
         final DragTouch touch;
         final WindowManager.LayoutParams layout;
-        final int shadowPadding;
         boolean shown;
 
         Control(Context context, Part part, String label, Runnable action, DragTouch.Callbacks drag) {
@@ -201,22 +189,6 @@ final class FreeformControls {
             layout.setFitInsetsTypes(0);
             layout.setTitle(WINDOW_TITLE);
 
-            if (part == Part.SHADOW) {
-                var shadow = new FloatingShadow(context, density);
-                view = shadow;
-                shadowPadding = shadow.padding;
-                touch = null;
-                layout.setTitle(SHADOW_TITLE);
-                layout.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-                        | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
-                layout.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
-                // Non-touchable application overlays must stay below Android's input opacity limit.
-                layout.alpha = Math.min(0.48f,
-                        context.getSystemService(InputManager.class).getMaximumObscuringOpacityForTouch());
-                return;
-            }
-            shadowPadding = 0;
             view = new ControlView(context, part);
             view.setContentDescription(label);
             touch = drag == null ? null : new DragTouch(view, drag);
@@ -233,18 +205,15 @@ final class FreeformControls {
         }
 
         boolean visibleAt(int offset) {
-            return offset >= 0 || part == Part.SHADOW || part == Part.LEFT || part == Part.RIGHT;
+            return offset >= 0 || part == Part.LEFT || part == Part.RIGHT;
         }
 
         void show(Rect frame) {
-            if (shown && layout.x == frame.left && layout.y == frame.top
-                    && layout.width == frame.width() && layout.height == frame.height()) {
+            if (shown && layout.x == frame.left && layout.y == frame.top) {
                 return;
             }
             layout.x = frame.left;
             layout.y = frame.top;
-            layout.width = frame.width();
-            layout.height = frame.height();
             if (shown) {
                 windows.updateViewLayout(view, layout);
             } else {
@@ -337,10 +306,11 @@ final class FreeformControls {
             }
             paint.setStyle(Paint.Style.STROKE);
             paint.setColor(Color.WHITE);
-            paint.setStrokeWidth(FloatingShadow.ARC_STROKE_DP);
+            paint.setStrokeWidth(ARC_STROKE_DP);
             paint.setStrokeCap(Paint.Cap.ROUND);
             float center = CORNER_RADIUS_DP + DragPlacement.CORNER_OVERHANG_DP;
-            float radius = FloatingShadow.ARC_RADIUS_DP;
+            // Put the outside of the white stroke on the task's rounded shadow outline.
+            float radius = CORNER_RADIUS_DP - ARC_STROKE_DP / 2f;
             float y = DragPlacement.CORNER_DRAW_DP - center;
             canvas.drawArc(center - radius, y - radius, center + radius, y + radius,
                     90, 90, false, paint);

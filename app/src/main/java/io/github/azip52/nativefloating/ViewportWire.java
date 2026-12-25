@@ -18,7 +18,7 @@ final class ViewportWire {
     static final int REJECTED = 0;
     static final int APPLIED = 1;
     static final int BUSY = 2;
-    static final int MAX_CONTROLS = 7;
+    static final int MAX_CONTROLS = 6;
 
     private record Response(int status, Rect viewport) {}
 

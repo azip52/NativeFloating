@@ -34,6 +34,7 @@ final class ViewportServer {
     private static final String LAUNCHER = "com.google.android.apps.nexuslauncher";
     private static final int FULLSCREEN = 1;
     private static final int FREEFORM = 5;
+    private static final float SHADOW_RADIUS_DP = 14f;
     private static final int REPAIR_ATTEMPTS = 12;
     private static final long REPAIR_INTERVAL_MS = 24;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -73,6 +74,7 @@ final class ViewportServer {
     private final Method scale;
     private final Method crop;
     private final Method cornerRadius;
+    private final Method shadowRadius;
     private final Method apply;
     private final Class<?> commitListener;
     private final Method addCommitListener;
@@ -93,6 +95,7 @@ final class ViewportServer {
         final Rect visual = new Rect();
         boolean repairRequested;
         boolean presented;
+        boolean hasTaskShadow;
         long generation;
 
         Lease(IBinder owner, IBinder.DeathRecipient death, Object task, ViewportLayout.Snapshot snapshot) {
@@ -150,6 +153,7 @@ final class ViewportServer {
         scale = method(tx, "setScale", surface, float.class, float.class);
         crop = method(tx, "setWindowCrop", surface, int.class, int.class);
         cornerRadius = method(tx, "setCornerRadius", surface, float.class);
+        shadowRadius = method(tx, "setShadowRadius", surface, float.class);
         apply = method(tx, "apply");
         commitListener = type(loader, "android.view.SurfaceControl$TransactionCommittedListener");
         addCommitListener = method(tx, "addTransactionCommittedListener", Executor.class, commitListener);
@@ -365,12 +369,12 @@ final class ViewportServer {
         }
         Object tx = transaction.newInstance();
         try {
-            setPresentation(tx, taskSurface, lease, visual);
             for (ViewportWire.Chrome item : chrome) {
                 if (!positionChrome(tx, wm, uid, item)) {
                     return ViewportWire.BUSY;
                 }
             }
+            setPresentation(tx, taskSurface, lease, visual);
             apply.invoke(tx);
             lease.visual.set(visual);
             lease.presented = true;
@@ -393,8 +397,7 @@ final class ViewportServer {
         }
         var attrs = (WindowManager.LayoutParams) windowAttrs.get(window);
         if (attrs.type != WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-                || !(FreeformControls.WINDOW_TITLE.contentEquals(attrs.getTitle())
-                    || FreeformControls.SHADOW_TITLE.contentEquals(attrs.getTitle()))) {
+                || !FreeformControls.WINDOW_TITLE.contentEquals(attrs.getTitle())) {
             return false;
         }
         Object surface = getSurface.invoke(window);
@@ -448,6 +451,9 @@ final class ViewportServer {
         float density = lease.snapshot.configuration().densityDpi / 160f;
         float radius = FreeformControls.CORNER_RADIUS_DP * density / factor;
         cornerRadius.invoke(tx, surface, Math.min(radius, Math.min(logical.width(), logical.height()) / 2f));
+        // SurfaceFlinger casts this from the post-transform crop, including while Shell animates the task.
+        shadowRadius.invoke(tx, surface, SHADOW_RADIUS_DP * density);
+        lease.hasTaskShadow = true;
     }
 
     private void onTransitionFinish(Object tx, Object info) {
@@ -512,14 +518,19 @@ final class ViewportServer {
     private void onTaskSurfacesPrepared(Object task) {
         try {
             for (Lease lease : leases.values()) {
-                if (lease.task == task && lease.presented && canPresent(lease) && !nativeOwnsSurface(task)) {
+                if (lease.task != task) {
+                    continue;
+                }
+                if (lease.hasTaskShadow && (Integer) getMode.invoke(task) != FREEFORM) {
+                    clearTaskShadow(lease, getSyncTransaction.invoke(task));
+                } else if (lease.presented && canPresent(lease) && !nativeOwnsSurface(task)) {
                     Object surface = getSurface.invoke(task);
                     if (validSurface(surface)) {
                         // Follow window relayout and other native updates in the same transaction.
                         setPresentation(getSyncTransaction.invoke(task), surface, lease, lease.visual);
                     }
-                    return;
                 }
+                return;
             }
         } catch (ReflectiveOperationException | RuntimeException failure) {
             Log.w(TAG, "VIEWPORT_PREPARE_SURFACE_FAILED", failure);
@@ -609,12 +620,38 @@ final class ViewportServer {
         }
     }
 
+    private void clearTaskShadow(Lease lease, Object tx) throws ReflectiveOperationException {
+        Object surface = getSurface.invoke(lease.task);
+        if (validSurface(surface)) {
+            shadowRadius.invoke(tx, surface, 0f);
+        }
+        lease.hasTaskShadow = false;
+    }
+
+    private void removeTaskShadow(Lease lease) {
+        if (!lease.hasTaskShadow) {
+            return;
+        }
+        try {
+            Object tx = transaction.newInstance();
+            try {
+                clearTaskShadow(lease, tx);
+                apply.invoke(tx);
+            } finally {
+                closeTransaction(tx);
+            }
+        } catch (ReflectiveOperationException | RuntimeException failure) {
+            Log.w(TAG, "VIEWPORT_SHADOW_RELEASE_FAILED", failure);
+        }
+    }
+
     private boolean stop(IBinder token, IBinder owner) {
         Lease lease = leases.get(token);
         if (lease == null || !lease.owner.equals(owner)) {
             return false;
         }
         leases.remove(token);
+        removeTaskShadow(lease);
         owner.unlinkToDeath(lease.death, 0);
         return true;
     }
@@ -626,6 +663,7 @@ final class ViewportServer {
                 return;
             }
             leases.remove(token);
+            removeTaskShadow(lease);
             try {
                 if (!lease.visual.isEmpty() && ownsFreeformTask(lease)) {
                     setAlwaysOnTop.invoke(lease.task, false);
