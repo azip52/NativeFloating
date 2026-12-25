@@ -298,8 +298,7 @@ final class FreeformTask {
                     () -> leaveWindow(request, Action.MINIMIZE),
                     () -> leaveWindow(request, Action.CLOSE),
                     dragCallbacks(request, Drag.MOVE),
-                    request.viewport.visual == null ? null : dragCallbacks(request, Drag.LEFT),
-                    request.viewport.visual == null ? null : dragCallbacks(request, Drag.RIGHT)));
+                    dragCallbacks(request, Drag.LEFT), dragCallbacks(request, Drag.RIGHT)));
         } catch (RuntimeException failure) {
             stopViewport(request);
             releaseControls();
@@ -475,7 +474,8 @@ final class FreeformTask {
                 return;
             }
             Rect current = platform.bounds(task);
-            if (current.width() != drag.origin.width() || current.height() != drag.origin.height()) {
+            if (drag.kind == Drag.MOVE
+                    && (current.width() != drag.origin.width() || current.height() != drag.origin.height())) {
                 cancelMove();
                 return;
             }
@@ -507,7 +507,7 @@ final class FreeformTask {
                 scheduleMove();
             } else if (drag.released) {
                 if (!current.equals(drag.origin)) {
-                    log.accept("FREEFORM_MOVED task=" + drag.request.taskId
+                    log.accept((drag.kind == Drag.MOVE ? "FREEFORM_MOVED" : "FREEFORM_SCALED") + " task=" + drag.request.taskId
                             + " from=" + drag.origin.toShortString() + " to=" + current.toShortString());
                 }
                 clearMove();
@@ -576,6 +576,14 @@ final class FreeformTask {
             }
             drag.expiresAt = 0;
             visual.set(drag.pending);
+            try {
+                managed.controls.afterDragFrame(visual);
+            } catch (RuntimeException failure) {
+                cancelMove();
+                main.post(refreshControls);
+                log.accept("FREEFORM_CONTROLS_FAILED task=" + request.taskId + " " + describe(failure));
+                return;
+            }
         }
         if (drag.released) {
             if (!visual.equals(drag.origin)) {
@@ -1136,7 +1144,7 @@ final class FreeformTask {
 
     private Rect placementBounds(Request request, Rect display) {
         Rect safe = safeBounds(request.launcher, display);
-        if (request.viewport.captured && !safe.isEmpty()) {
+        if (!safe.isEmpty()) {
             FreeformControls.reserveCornerSpace(safe, request.launcher.getResources().getDisplayMetrics().density);
         }
         return safe;

@@ -393,7 +393,8 @@ final class ViewportServer {
         }
         var attrs = (WindowManager.LayoutParams) windowAttrs.get(window);
         if (attrs.type != WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-                || !FreeformControls.WINDOW_TITLE.contentEquals(attrs.getTitle())) {
+                || !(FreeformControls.WINDOW_TITLE.contentEquals(attrs.getTitle())
+                    || FreeformControls.SHADOW_TITLE.contentEquals(attrs.getTitle()))) {
             return false;
         }
         Object surface = getSurface.invoke(window);

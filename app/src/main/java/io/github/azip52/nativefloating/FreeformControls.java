@@ -8,6 +8,7 @@ import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
+import android.hardware.input.InputManager;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -23,6 +24,7 @@ import java.util.List;
 final class FreeformControls {
     static final String OVERLAY_PERMISSION = "android.permission.SYSTEM_APPLICATION_OVERLAY";
     static final String WINDOW_TITLE = "NativeFloating controls";
+    static final String SHADOW_TITLE = "NativeFloating shadow";
     static final int CORNER_RADIUS_DP = 12;
     private static final int HANDLE_LENGTH_DP = 44;
     private static final int HANDLE_BACKGROUND_PX = 2;
@@ -32,7 +34,7 @@ final class FreeformControls {
     private final WindowManager windows;
     private final List<Control> items = new ArrayList<>();
     private final float density;
-    private final boolean resizeEnabled;
+    private final int handleWidth;
     private final Rect lastBounds = new Rect();
     private boolean attached;
 
@@ -47,15 +49,14 @@ final class FreeformControls {
                 null);
         windows = context.getSystemService(WindowManager.class);
         density = context.getResources().getDisplayMetrics().density;
-        resizeEnabled = resizeLeft != null && resizeRight != null;
+        handleWidth = px(HANDLE_LENGTH_DP + 4) + 2 * HANDLE_BACKGROUND_PX;
+        items.add(new Control(context, Part.SHADOW, null, null, null));
         items.add(new Control(context, Part.MAXIMIZE, "恢复全屏", maximize, null));
         items.add(new Control(context, Part.MINIMIZE, "收起浮窗", minimize, null));
         items.add(new Control(context, Part.MOVE, "移动浮窗", focus, move));
         items.add(new Control(context, Part.CLOSE, "关闭浮窗", close, null));
-        if (resizeEnabled) {
-            items.add(new Control(context, Part.LEFT, "从左下角缩放浮窗", focus, resizeLeft));
-            items.add(new Control(context, Part.RIGHT, "从右下角缩放浮窗", focus, resizeRight));
-        }
+        items.add(new Control(context, Part.LEFT, "从左下角缩放浮窗", focus, resizeLeft));
+        items.add(new Control(context, Part.RIGHT, "从右下角缩放浮窗", focus, resizeRight));
     }
 
     private int px(float dp) {
@@ -68,9 +69,7 @@ final class FreeformControls {
 
     Rect safeBounds() {
         Rect safe = safeBounds(windows.getMaximumWindowMetrics());
-        if (resizeEnabled) {
-            reserveCornerSpace(safe, density);
-        }
+        reserveCornerSpace(safe, density);
         return safe;
     }
 
@@ -91,24 +90,49 @@ final class FreeformControls {
             return false;
         }
         boolean newlyAttached = !attached;
-        for (Control item : items) {
-            item.show(frame(item, bounds));
-        }
+        syncWindows(bounds, true);
         lastBounds.set(bounds);
         attached = true;
         return newlyAttached;
     }
 
     ViewportWire.Chrome[] pose(Rect bounds) {
-        var chrome = new ViewportWire.Chrome[items.size()];
-        for (int i = 0; i < items.size(); i++) {
-            Control item = items.get(i);
-            chrome[i] = new ViewportWire.Chrome(item.view.getWindowToken(), frame(item, bounds));
+        var chrome = new ArrayList<ViewportWire.Chrome>(items.size());
+        int offset = captionOffset(bounds);
+        for (Control item : items) {
+            if (item.shown && item.visibleAt(offset) && item.view.getWindowToken() != null) {
+                chrome.add(new ViewportWire.Chrome(item.view.getWindowToken(), frame(item, bounds, offset)));
+            }
         }
-        return chrome;
+        return chrome.toArray(new ViewportWire.Chrome[0]);
     }
 
-    private Rect frame(Control item, Rect bounds) {
+    private int captionOffset(Rect bounds) {
+        return DragPlacement.captionOffset(bounds.width(), px(28), px(2), px(3), handleWidth);
+    }
+
+    /** Keep active resize inputs attached while crossing the caption threshold mid-gesture. */
+    void afterDragFrame(Rect bounds) {
+        syncWindows(bounds, false);
+        lastBounds.setEmpty();
+    }
+
+    private void syncWindows(Rect bounds, boolean settle) {
+        int offset = captionOffset(bounds);
+        for (Control item : items) {
+            if (!item.visibleAt(offset)) {
+                item.hide();
+            } else if (settle || !item.shown || item.part == Part.SHADOW) {
+                Rect target = frame(item, bounds, offset);
+                if (settle || !item.shown || item.layout.width != target.width()
+                        || item.layout.height != target.height()) {
+                    item.show(target);
+                }
+            }
+        }
+    }
+
+    private Rect frame(Control item, Rect bounds, int offset) {
         int gap = px(2);
         int margin = px(3);
         int button = px(28);
@@ -118,12 +142,11 @@ final class FreeformControls {
             case MAXIMIZE -> x = bounds.left + margin;
             case MINIMIZE -> x = bounds.left + margin + button + gap;
             case CLOSE -> x = bounds.right - margin - button;
-            case MOVE -> {
-                var handle = DragPlacement.captionHandle(bounds.width(), button, gap, margin, item.layout.width);
-                x = bounds.left + handle.offset();
-                if (handle.belowButtons()) {
-                    y = Math.min(y + button, Math.max(bounds.top, bounds.bottom - item.layout.height));
-                }
+            case MOVE -> x = bounds.left + offset;
+            case SHADOW -> {
+                Rect shadow = new Rect(bounds);
+                shadow.inset(-item.shadowPadding, -item.shadowPadding);
+                return shadow;
             }
             case LEFT, RIGHT -> {
                 boolean left = item.part == Part.LEFT;
@@ -153,20 +176,21 @@ final class FreeformControls {
         lastBounds.setEmpty();
     }
 
-    private enum Part { MAXIMIZE, MINIMIZE, MOVE, CLOSE, LEFT, RIGHT }
+    private enum Part { SHADOW, MAXIMIZE, MINIMIZE, MOVE, CLOSE, LEFT, RIGHT }
 
     private final class Control {
         final Part part;
         final View view;
         final DragTouch touch;
         final WindowManager.LayoutParams layout;
+        final int shadowPadding;
         boolean shown;
 
         Control(Context context, Part part, String label, Runnable action, DragTouch.Callbacks drag) {
             this.part = part;
             boolean corner = part == Part.LEFT || part == Part.RIGHT;
             int size = corner ? DragPlacement.cornerSize(density) : px(28);
-            int width = part == Part.MOVE ? px(HANDLE_LENGTH_DP + 4) + 2 * HANDLE_BACKGROUND_PX : size;
+            int width = part == Part.MOVE ? handleWidth : size;
             layout = new WindowManager.LayoutParams(width, size,
                     WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
@@ -177,6 +201,22 @@ final class FreeformControls {
             layout.setFitInsetsTypes(0);
             layout.setTitle(WINDOW_TITLE);
 
+            if (part == Part.SHADOW) {
+                var shadow = new FloatingShadow(context, density);
+                view = shadow;
+                shadowPadding = shadow.padding;
+                touch = null;
+                layout.setTitle(SHADOW_TITLE);
+                layout.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                        | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
+                layout.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+                // Non-touchable application overlays must stay below Android's input opacity limit.
+                layout.alpha = Math.min(0.48f,
+                        context.getSystemService(InputManager.class).getMaximumObscuringOpacityForTouch());
+                return;
+            }
+            shadowPadding = 0;
             view = new ControlView(context, part);
             view.setContentDescription(label);
             touch = drag == null ? null : new DragTouch(view, drag);
@@ -192,12 +232,19 @@ final class FreeformControls {
             }
         }
 
+        boolean visibleAt(int offset) {
+            return offset >= 0 || part == Part.SHADOW || part == Part.LEFT || part == Part.RIGHT;
+        }
+
         void show(Rect frame) {
-            if (shown && layout.x == frame.left && layout.y == frame.top) {
+            if (shown && layout.x == frame.left && layout.y == frame.top
+                    && layout.width == frame.width() && layout.height == frame.height()) {
                 return;
             }
             layout.x = frame.left;
             layout.y = frame.top;
+            layout.width = frame.width();
+            layout.height = frame.height();
             if (shown) {
                 windows.updateViewLayout(view, layout);
             } else {
@@ -290,10 +337,10 @@ final class FreeformControls {
             }
             paint.setStyle(Paint.Style.STROKE);
             paint.setColor(Color.WHITE);
-            paint.setStrokeWidth(2.6f);
+            paint.setStrokeWidth(FloatingShadow.ARC_STROKE_DP);
             paint.setStrokeCap(Paint.Cap.ROUND);
             float center = CORNER_RADIUS_DP + DragPlacement.CORNER_OVERHANG_DP;
-            float radius = CORNER_RADIUS_DP + 2;
+            float radius = FloatingShadow.ARC_RADIUS_DP;
             float y = DragPlacement.CORNER_DRAW_DP - center;
             canvas.drawArc(center - radius, y - radius, center + radius, y + radius,
                     90, 90, false, paint);

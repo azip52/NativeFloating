@@ -87,8 +87,12 @@ public final class DragPlacementTest {
     }
 
     @Test
-    public void longHandleKeepsClearOfTheButtonsInTheSmallestWindow() {
-        assertEquals(new DragPlacement.CaptionHandle(37, true), DragPlacement.captionHandle(124, 28, 2, 3, 50));
-        assertEquals(new DragPlacement.CaptionHandle(99, false), DragPlacement.captionHandle(248, 28, 2, 3, 50));
+    public void captionFitsExactlyAtTheSingleRowBoundary() {
+        assertEquals(-1, DragPlacement.captionOffset(145, 28, 2, 3, 50));
+        assertEquals(63, DragPlacement.captionOffset(146, 28, 2, 3, 50));
+        assertEquals(99, DragPlacement.captionOffset(248, 28, 2, 3, 50));
+        // Independently rounded pixels at 390 dpi, including the handle's 2 px border.
+        assertEquals(-1, DragPlacement.captionOffset(353, 68, 5, 7, 121));
+        assertEquals(153, DragPlacement.captionOffset(354, 68, 5, 7, 121));
     }
 }
