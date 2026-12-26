@@ -446,7 +446,19 @@ final class ViewportServer {
         if (chrome != null && window == null) return ViewportWire.BUSY;
         if (chrome != null && chrome.redraw()) {
             long sequence = lease.frames.request();
-            Consumer<Object> draw = tx -> finishDraw(lease, generation, sequence, visual, tx);
+            // Relayout may expose the new buffer a frame before WM finishes drawing it.
+            // Keep the validated control container behind the same gate as the incoming task.
+            Object controls = !lease.session.presented() && lease.resetAlpha ? getSurface.invoke(window) : null;
+            if (controls != null) {
+                Object mask = transaction.newInstance();
+                try {
+                    transitionAccess.alpha.invoke(mask, controls, 0f);
+                    apply.invoke(mask);
+                } finally {
+                    closeTransaction(mask);
+                }
+            }
+            Consumer<Object> draw = tx -> finishDraw(lease, generation, sequence, visual, controls, tx);
             applyWithNextDraw.invoke(window, draw);
             watchDraw(lease, generation, sequence);
             return ViewportWire.DRAW_PENDING;
@@ -481,7 +493,7 @@ final class ViewportServer {
     }
 
     // Called by WindowState under the WM lock, in the transaction containing the new control buffer.
-    private void finishDraw(Lease lease, long generation, long sequence, Rect visual, Object tx) {
+    private void finishDraw(Lease lease, long generation, long sequence, Rect visual, Object controls, Object tx) {
         if (!lease.session.accepts(generation) || !lease.frames.complete(sequence)) return;
         try {
             Object surface = getSurface.invoke(lease.task);
@@ -491,6 +503,13 @@ final class ViewportServer {
                 return;
             }
             boolean first = !lease.session.presented();
+            if (controls != null) {
+                if (!validSurface(controls)) {
+                    notifyClient(lease);
+                    return;
+                }
+                transitionAccess.alpha.invoke(tx, controls, 1f);
+            }
             compose(tx, surface, lease, visual);
             markPresented(lease, generation, visual);
             if (first) {

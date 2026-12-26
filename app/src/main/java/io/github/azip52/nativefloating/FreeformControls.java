@@ -10,6 +10,7 @@ import android.graphics.Rect;
 import android.graphics.Region;
 import android.widget.FrameLayout;
 import android.hardware.display.DisplayManager;
+import android.hardware.input.InputManager;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -36,6 +37,7 @@ final class FreeformControls {
     private final List<Control> items = new ArrayList<>();
     private final float density;
     private final int handleWidth;
+    private final float opacity;
     private final Rect lastBounds = new Rect();
     private final FrameLayout root;
     private final WindowManager.LayoutParams layout;
@@ -54,6 +56,9 @@ final class FreeformControls {
         Context context = launcher.createWindowContext(display, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 null);
         windows = context.getSystemService(WindowManager.class);
+        // InputDispatcher checks the whole overlay frame even outside its touchable region.
+        // Respect the platform limit so touches on transparent content reach the application.
+        opacity = context.getSystemService(InputManager.class).getMaximumObscuringOpacityForTouch();
         density = context.getResources().getDisplayMetrics().density;
         handleWidth = px(HANDLE_LENGTH_DP + 4) + 2 * HANDLE_BACKGROUND_PX;
         root = new FrameLayout(context) {
@@ -144,7 +149,7 @@ final class FreeformControls {
 
     void draw(Rect bounds) {
         drawing = true;
-        layout.alpha = 1;
+        layout.alpha = opacity;
         place(bounds);
         windows.updateViewLayout(root, layout);
         root.invalidate();
@@ -154,7 +159,7 @@ final class FreeformControls {
         if (enabled && lastBounds.equals(bounds)) return false;
         boolean first = !enabled;
         drawing = enabled = true;
-        layout.alpha = 1;
+        layout.alpha = opacity;
         layout.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
         place(bounds);
         if (attached) {
