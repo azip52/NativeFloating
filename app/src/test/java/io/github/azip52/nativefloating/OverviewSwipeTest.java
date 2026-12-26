@@ -133,6 +133,23 @@ public final class OverviewSwipeTest {
     }
 
     @Test
+    public void fixedPortraitLauncherDoesNotChangeLandscapeGestureCoordinates() {
+        for (int rotation : new int[]{1, 3}) {
+            var screen = new OverviewSwipe.Screen(2404, 1080, rotation, OverviewSwipe.Edge.BOTTOM);
+            var swipe = new OverviewSwipe(screen, 1180, 1076);
+            swipe.observe(screen, 1180, 540);
+            assertEquals(OverviewSwipe.Phase.GUIDE, swipe.phase());
+            assertEquals(rotation, screen.turnsToRoot(1080, 2404, 0));
+            assertEquals(rotation, screen.turnsToRoot(1080, 2404, rotation));
+            assertEquals(0, screen.turnsToRoot(2404, 1080, rotation));
+            swipe.observe(screen, 1180, 361);
+            assertFalse(swipe.needsThresholdFeedback());
+            swipe.observe(screen, 1180, 360);
+            assertTrue(swipe.needsThresholdFeedback());
+        }
+    }
+
+    @Test
     public void rotationOrInvalidInputCancelsTheWholeStream() {
         var rotated = new OverviewSwipe.Screen(1080, 2400, 2, OverviewSwipe.Edge.BOTTOM);
         var swipe = new OverviewSwipe(PHONE, 540, 2390);

@@ -70,7 +70,7 @@ final class OverviewGuide extends View implements ViewTreeObserver.OnPreDrawList
         this.screen = screen;
         this.taskId = taskId;
         this.log = log;
-        hint = new Hint(getContext().createWindowContext(root.getDisplay(),
+        hint = new Hint(getContext().getApplicationContext().createWindowContext(root.getDisplay(),
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null), screen);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         fade.setDuration(90);
@@ -109,8 +109,7 @@ final class OverviewGuide extends View implements ViewTreeObserver.OnPreDrawList
     @Override public boolean onPreDraw() {
         if (closed) return true;
         try {
-            if (root.getWidth() != getWidth() || root.getHeight() != getHeight()
-                    || root.getDisplay() == null || root.getDisplay().getRotation() != screen.rotation()) {
+            if (root.getWidth() != getWidth() || root.getHeight() != getHeight() || root.getDisplay() == null) {
                 close();
                 return true;
             }
@@ -183,20 +182,25 @@ final class OverviewGuide extends View implements ViewTreeObserver.OnPreDrawList
     @Override public void onViewDetachedFromWindow(View view) { close(); }
 
     @Override protected void onDraw(Canvas canvas) {
-        if (phase == Phase.HIDDEN || phase == Phase.NATIVE || closed) return;
-        float width = getWidth();
-        float height = getHeight();
-        if (amount > 0f) {
-            shade.setColor(Color.BLACK);
-            shade.setAlpha(Math.round((phase == Phase.READY ? 128 : 56) * amount));
-            if (screen.edge() == Edge.BOTTOM) {
-                canvas.drawRect(0, 0, width, screen.boundary() * height / screen.height(), shade);
-            } else {
-                float span = screen.boundary() * width / screen.width();
-                float left = screen.edge() == Edge.LEFT ? width - span : 0;
-                canvas.drawRect(left, 0, left + span, height, shade);
-            }
+        if (phase == Phase.HIDDEN || closed || amount <= 0f || root.getDisplay() == null) return;
+        int turns = screen.turnsToRoot(getWidth(), getHeight(), root.getDisplay().getRotation());
+        float width = screen.width();
+        float height = screen.height();
+        int saved = canvas.save();
+        canvas.translate(getWidth() / 2f, getHeight() / 2f);
+        canvas.rotate(90f * turns);
+        canvas.scale((turns % 2 == 0 ? getWidth() : getHeight()) / width,
+                (turns % 2 == 0 ? getHeight() : getWidth()) / height);
+        canvas.translate(-width / 2f, -height / 2f);
+        shade.setColor(Color.BLACK);
+        shade.setAlpha(Math.round((phase == Phase.READY ? 128 : 56) * amount));
+        if (screen.edge() == Edge.BOTTOM) {
+            canvas.drawRect(0, 0, width, screen.boundary(), shade);
+        } else {
+            float left = screen.edge() == Edge.LEFT ? width - screen.boundary() : 0;
+            canvas.drawRect(left, 0, left + screen.boundary(), height, shade);
         }
+        canvas.restoreToCount(saved);
     }
 
     private static final class Hint extends View {

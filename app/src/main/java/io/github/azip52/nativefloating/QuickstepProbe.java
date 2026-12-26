@@ -181,8 +181,10 @@ final class QuickstepProbe {
         MotionEvent event = (MotionEvent) chain.getArg(0);
         Object consumer = chain.getThisObject();
         int action = event.getActionMasked();
-        float x = event.getRawX();
-        float y = event.getRawY();
+        // Quickstep's input monitor supplies display coordinates, already adjusted by
+        // RotationTouchHelper. This is not a local event delivered to an Android View.
+        float x = event.getX();
+        float y = event.getY();
         Contact current = contact;
         if (action == MotionEvent.ACTION_DOWN) {
             resetContact();
@@ -284,6 +286,9 @@ final class QuickstepProbe {
             }
             current.swipe.observe(screen, x, y);
             if (current.swipe.phase() == OverviewSwipe.Phase.NATIVE) {
+                if (!screen.equals(current.swipe.screen())) {
+                    log.accept("QUICKSTEP_DISPLAY_CHANGED from=" + current.swipe.screen() + " to=" + screen);
+                }
                 resetContact();
                 return;
             }
@@ -456,7 +461,7 @@ final class QuickstepProbe {
             Method invalidate, Field context, Field gestureState,
             Method runningTasks, Field deviceState, Method navBarPosition, Method leftEdge,
             Method rightEdge, Constructor<?> displayInfo, Method readDisplayInfo, Field logicalWidth,
-            Field logicalHeight) {
+            Field logicalHeight, Field rotation) {
 
         static Targets resolve(ClassLoader loader) throws ReflectiveOperationException {
             Class<?> logic = load(loader, "com.android.quickstep.SwipeUpAnimationLogic");
@@ -491,7 +496,8 @@ final class QuickstepProbe {
                     field(handler, "mDeviceState", device), method(device, "getNavBarPosition", bar),
                     method(bar, "isLeftEdge", boolean.class), method(bar, "isRightEdge", boolean.class),
                     infoConstructor, method(Display.class, "getDisplayInfo", boolean.class, info),
-                    field(info, "logicalWidth", int.class), field(info, "logicalHeight", int.class));
+                    field(info, "logicalWidth", int.class), field(info, "logicalHeight", int.class),
+                    field(info, "rotation", int.class));
         }
 
         private static Method findHomeFinish(ClassLoader loader, Class<?> handler) {
@@ -520,8 +526,10 @@ final class QuickstepProbe {
             }
             OverviewSwipe.Edge edge = (Boolean) leftEdge.invoke(nav) ? OverviewSwipe.Edge.LEFT
                     : (Boolean) rightEdge.invoke(nav) ? OverviewSwipe.Edge.RIGHT : OverviewSwipe.Edge.BOTTOM;
+            // Display.getRotation() may follow Launcher's temporary fixed rotation while
+            // getDisplayInfo() still describes the landscape input viewport. Use one snapshot.
             return new OverviewSwipe.Screen(logicalWidth.getInt(info), logicalHeight.getInt(info),
-                    display.getRotation(), edge);
+                    rotation.getInt(info), edge);
         }
 
         private static Method findEndTarget(Class<?> type, Class<?> result) throws NoSuchMethodException {

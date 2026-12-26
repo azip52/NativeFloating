@@ -22,6 +22,16 @@ final class OverviewSwipe {
             };
         }
         float across(float x, float y) { return edge == Edge.BOTTOM ? x : y; }
+
+        // Quarter turns from the input viewport into the launcher's buffer. A portrait
+        // launcher can stay portrait while Android rotates its surface over a landscape app.
+        int turnsToRoot(int rootWidth, int rootHeight, int rootRotation) {
+            int delta = (rotation - rootRotation + 4) % 4;
+            boolean swapped = (width > height) != (rootWidth > rootHeight);
+            if (swapped && delta % 2 == 0) return rotation == 3 ? 3 : 1;
+            if (!swapped && delta % 2 != 0) return 0;
+            return delta;
+        }
     }
 
     private final Screen screen;
