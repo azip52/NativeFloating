@@ -6,9 +6,9 @@ NativeFloating 是一个面向类原生 Android 的浮窗模块。用户从前�
 
 ## 当前开发状态
 
-Git 标签 `1.0` 记录了已阶段验收的基线。后续开发在 `fix/float-swap-and-control-layout` 分支上进行，当前应用为 **`1.0-dev.4`（版本码 25）**。GitHub Actions 已通过单元测试并生成 APK，已覆盖安装到 Pixel 11 Pro XL 并发出重启命令。[当前代码](https://github.com/azip52/NativeFloating/tree/1.0-dev.4) · [构建产物](https://github.com/azip52/NativeFloating/actions/runs/51772467620)
+后续开发统一在 `main` 进行。当前开发版为 **1.1-dev.1（版本码 26）**。本版把任务模式确认和视口提交分开跟踪，引入按次激活的视口会话、交换回滚和释放重试。固定视口不可用时保留原生手势，避免退到改变应用布局的缩放路径。
 
-真机已验证横屏 VLC 首次长上滑时收起原有信息浮窗，以及窄窗顶栏随宽度隐藏和恢复。新版为解决运动中阴影短暂脱离的问题，将整窗投影移到任务表面。**新版阴影的真机逐帧验收仍待完成**。接手时从这项测试继续。[开发交接](HANDOFF.md#接手后的第一项测试)
+[1.0-dev.4](https://github.com/azip52/NativeFloating/tree/1.0-dev.4) 的运动阴影已通过真机逐帧验证。继续检查转场首尾、控件显隐和视频恢复。[开发交接](HANDOFF.md#接手后的第一项测试)
 
 ## 唯一触发入口
 

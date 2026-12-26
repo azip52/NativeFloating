@@ -27,6 +27,7 @@ import java.util.concurrent.Executor;
 
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
+import io.github.libxposed.api.error.HookFailedError;
 
 /** Composes the owned task and its launcher controls in one SurfaceFlinger transaction. */
 final class ViewportServer {
@@ -94,9 +95,12 @@ final class ViewportServer {
         final ViewportLayout.Snapshot snapshot;
         final Rect visual = new Rect();
         boolean repairRequested;
-        boolean presented;
+        final ViewportSession session = new ViewportSession();
         boolean hasTaskShadow;
-        long generation;
+        boolean shadowClearQueued;
+        boolean releaseScheduled;
+        boolean resetSurface;
+        boolean wokeClient;
 
         Lease(IBinder owner, IBinder.DeathRecipient death, Object task, ViewportLayout.Snapshot snapshot) {
             this.owner = owner;
@@ -153,7 +157,14 @@ final class ViewportServer {
         scale = method(tx, "setScale", surface, float.class, float.class);
         crop = method(tx, "setWindowCrop", surface, int.class, int.class);
         cornerRadius = method(tx, "setCornerRadius", surface, float.class);
-        shadowRadius = method(tx, "setShadowRadius", surface, float.class);
+        Method shadow;
+        try {
+            shadow = method(tx, "setShadowRadius", surface, float.class);
+        } catch (NoSuchMethodException missing) {
+            shadow = null;
+            Log.w(TAG, "VIEWPORT_SHADOW_UNAVAILABLE");
+        }
+        shadowRadius = shadow;
         apply = method(tx, "apply");
         commitListener = type(loader, "android.view.SurfaceControl$TransactionCommittedListener");
         addCommitListener = method(tx, "addTransactionCommittedListener", Executor.class, commitListener);
@@ -200,9 +211,13 @@ final class ViewportServer {
                                 (Parcel) chain.getArg(2));
                     }));
             Log.i(TAG, "VIEWPORT_SERVER_READY");
-        } catch (ReflectiveOperationException | RuntimeException unavailable) {
-            for (var hook : hooks) {
-                hook.unhook();
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError | HookFailedError unavailable) {
+            for (int i = hooks.size() - 1; i >= 0; i--) {
+                try {
+                    hooks.get(i).unhook();
+                } catch (RuntimeException | HookFailedError failure) {
+                    Log.w(TAG, "VIEWPORT_UNHOOK_FAILED", failure);
+                }
             }
             Log.w(TAG, "VIEWPORT_SERVER_UNAVAILABLE", unavailable);
         }
@@ -224,6 +239,7 @@ final class ViewportServer {
             IBinder token = data.readStrongBinder();
             Rect visual = data.readTypedObject(Rect.CREATOR);
             IBinder owner = data.readStrongBinder();
+            long generation = data.readLong();
             int count = data.readInt();
             if (token == null || owner == null || count < 0 || count > ViewportWire.MAX_CONTROLS
                     || (command != ViewportWire.PRESENT && count != 0)) {
@@ -245,10 +261,12 @@ final class ViewportServer {
                 }
                 status = switch (command) {
                     case ViewportWire.CAPTURE -> result(captured != null);
-                    case ViewportWire.START -> result(start(token, owner, visual));
-                    case ViewportWire.PRESENT -> present(token, owner, visual, windowManager.get(atm), uid, chrome);
+                    case ViewportWire.START -> result(start(token, owner, generation, visual));
+                    case ViewportWire.PRESENT -> present(token, owner, generation, visual, liveWm, uid, chrome);
+                    case ViewportWire.PROBE -> probe(token, owner);
+                    case ViewportWire.PARK -> park(token, owner, generation);
                     case ViewportWire.ENTRY_READY -> entryReady(token, owner);
-                    case ViewportWire.STOP -> result(stop(token, owner));
+                    case ViewportWire.STOP -> stop(lock, token, owner, generation);
                     default -> ViewportWire.REJECTED;
                 };
             }
@@ -294,7 +312,8 @@ final class ViewportServer {
         }
         Lease previous = leases.get(token);
         if (previous != null) {
-            return previous.owner.equals(owner) ? new Rect(previous.logical()) : null;
+            return previous.owner.equals(owner) && !previous.session.releasing()
+                    ? new Rect(previous.logical()) : null;
         }
         if (leases.size() >= 3) {
             return null;
@@ -309,15 +328,23 @@ final class ViewportServer {
         return new Rect(snapshot.logical());
     }
 
-    private boolean start(IBinder token, IBinder owner, Rect visual) throws ReflectiveOperationException {
+    private int probe(IBinder token, IBinder owner) throws ReflectiveOperationException {
+        Lease lease = leases.get(token);
+        if (lease == null || !lease.owner.equals(owner) || fromBinder.invoke(null, token) != lease.task
+                || getParent.invoke(lease.task) == null) {
+            return ViewportWire.GONE;
+        }
+        return ViewportWire.APPLIED;
+    }
+
+    private boolean start(IBinder token, IBinder owner, long generation, Rect visual) throws ReflectiveOperationException {
         Lease lease = leases.get(token);
         if (lease == null || !lease.owner.equals(owner) || (Integer) getMode.invoke(lease.task) != FULLSCREEN
-                || !sameAspect(lease.logical(), visual)) {
+                || !sameAspect(lease.logical(), visual) || !lease.session.start(generation)) {
             return false;
         }
         lease.repairRequested = false;
-        lease.presented = false;
-        lease.generation++;
+        lease.wokeClient = false;
         lease.visual.set(visual);
         return true;
     }
@@ -335,11 +362,11 @@ final class ViewportServer {
         return (Boolean) inPlayingTransition.invoke(transitionController.get(task), task);
     }
 
-    private int present(IBinder token, IBinder owner, Rect visual, Object wm, int uid,
+    private int present(IBinder token, IBinder owner, long generation, Rect visual, Object wm, int uid,
             ViewportWire.Chrome[] chrome) throws ReflectiveOperationException {
         Lease lease = leases.get(token);
-        if (lease == null || !lease.owner.equals(owner) || (Integer) getMode.invoke(lease.task) != FREEFORM
-                || !validPose(lease.task, lease.logical(), visual)) {
+        if (lease == null || !lease.owner.equals(owner) || !lease.session.accepts(generation)
+                || (Integer) getMode.invoke(lease.task) != FREEFORM || !validPose(lease.task, lease.logical(), visual)) {
             return ViewportWire.REJECTED;
         }
         if (playingTransition(lease.task)) {
@@ -377,7 +404,7 @@ final class ViewportServer {
             setPresentation(tx, taskSurface, lease, visual);
             apply.invoke(tx);
             lease.visual.set(visual);
-            lease.presented = true;
+            lease.session.presented(generation);
             lease.repairRequested = false;
             return ViewportWire.APPLIED;
         } finally {
@@ -452,8 +479,11 @@ final class ViewportServer {
         float radius = FreeformControls.CORNER_RADIUS_DP * density / factor;
         cornerRadius.invoke(tx, surface, Math.min(radius, Math.min(logical.width(), logical.height()) / 2f));
         // SurfaceFlinger casts this from the post-transform crop, including while Shell animates the task.
-        shadowRadius.invoke(tx, surface, SHADOW_RADIUS_DP * density);
-        lease.hasTaskShadow = true;
+        if (shadowRadius != null) {
+            shadowRadius.invoke(tx, surface, SHADOW_RADIUS_DP * density);
+            lease.hasTaskShadow = true;
+            lease.shadowClearQueued = false;
+        }
     }
 
     private void onTransitionFinish(Object tx, Object info) {
@@ -504,7 +534,7 @@ final class ViewportServer {
     }
 
     private boolean canPresent(Lease lease) throws ReflectiveOperationException {
-        return usable(lease) && validPose(lease.task, lease.logical(), lease.visual);
+        return lease.session.active() && usable(lease) && validPose(lease.task, lease.logical(), lease.visual);
     }
 
     private boolean hasLeash(Object task) throws ReflectiveOperationException {
@@ -521,13 +551,15 @@ final class ViewportServer {
                 if (lease.task != task) {
                     continue;
                 }
-                if (lease.hasTaskShadow && (Integer) getMode.invoke(task) != FREEFORM) {
+                if (lease.hasTaskShadow && !lease.shadowClearQueued && (Integer) getMode.invoke(task) != FREEFORM) {
                     clearTaskShadow(lease, getSyncTransaction.invoke(task));
-                } else if (lease.presented && canPresent(lease) && !nativeOwnsSurface(task)) {
+                    lease.shadowClearQueued = true;
+                } else if (canPresent(lease) && !nativeOwnsSurface(task)) {
                     Object surface = getSurface.invoke(task);
                     if (validSurface(surface)) {
                         // Follow window relayout and other native updates in the same transaction.
                         setPresentation(getSyncTransaction.invoke(task), surface, lease, lease.visual);
+                        wakeClient(lease);
                     }
                 }
                 return;
@@ -538,7 +570,7 @@ final class ViewportServer {
     }
 
     private void repairAfterCommit(Object tx, Lease lease) throws ReflectiveOperationException {
-        long generation = lease.generation;
+        long generation = lease.session.generation();
         Executor executor = command -> main.post(command);
         Object listener = Proxy.newProxyInstance(commitListener.getClassLoader(), new Class<?>[]{commitListener},
                 (proxy, method, args) -> switch (method.getName()) {
@@ -561,7 +593,7 @@ final class ViewportServer {
         }
         synchronized (lock) {
             try {
-                if (lease.generation != generation || !leases.containsValue(lease) || !canPresent(lease)) {
+                if (!lease.session.accepts(generation) || !leases.containsValue(lease) || !canPresent(lease)) {
                     return;
                 }
                 Object surface = getSurface.invoke(lease.task);
@@ -576,6 +608,7 @@ final class ViewportServer {
                 try {
                     setPresentation(tx, surface, lease, lease.visual);
                     apply.invoke(tx);
+                    wakeClient(lease);
                 } finally {
                     closeTransaction(tx);
                 }
@@ -583,6 +616,13 @@ final class ViewportServer {
                 Log.w(TAG, "VIEWPORT_LATE_COMMIT_FAILED", failure);
             }
         }
+    }
+
+    private void wakeClient(Lease lease) {
+        if (lease.session.presented() || lease.wokeClient) return;
+        lease.wokeClient = true;
+        long generation = lease.session.generation();
+        main.post(() -> ViewportWire.notifyReady(lease.owner, generation));
     }
 
     boolean hasActiveLayouts() {
@@ -601,7 +641,8 @@ final class ViewportServer {
 
     private ViewportLayout.Active layoutForTaskLocked(Object task) throws ReflectiveOperationException {
         for (Lease lease : leases.values()) {
-            if (lease.task == task && !lease.visual.isEmpty() && (Integer) getMode.invoke(task) == FREEFORM) {
+            if (lease.task == task && lease.session.active() && !lease.visual.isEmpty()
+                    && (Integer) getMode.invoke(task) == FREEFORM) {
                 return new ViewportLayout.Active(lease.snapshot, new Rect((Rect) getBounds.invoke(task)),
                         new Rect(lease.visual));
             }
@@ -622,70 +663,106 @@ final class ViewportServer {
 
     private void clearTaskShadow(Lease lease, Object tx) throws ReflectiveOperationException {
         Object surface = getSurface.invoke(lease.task);
-        if (validSurface(surface)) {
+        if (shadowRadius != null && validSurface(surface)) {
             shadowRadius.invoke(tx, surface, 0f);
         }
-        lease.hasTaskShadow = false;
     }
 
-    private void removeTaskShadow(Lease lease) {
-        if (!lease.hasTaskShadow) {
-            return;
-        }
-        try {
-            Object tx = transaction.newInstance();
-            try {
-                clearTaskShadow(lease, tx);
-                apply.invoke(tx);
-            } finally {
-                closeTransaction(tx);
-            }
-        } catch (ReflectiveOperationException | RuntimeException failure) {
-            Log.w(TAG, "VIEWPORT_SHADOW_RELEASE_FAILED", failure);
-        }
-    }
-
-    private boolean stop(IBinder token, IBinder owner) {
+    private int park(IBinder token, IBinder owner, long generation) throws ReflectiveOperationException {
         Lease lease = leases.get(token);
-        if (lease == null || !lease.owner.equals(owner)) {
-            return false;
-        }
-        leases.remove(token);
-        removeTaskShadow(lease);
-        owner.unlinkToDeath(lease.death, 0);
-        return true;
+        if (lease == null || !lease.owner.equals(owner)) return ViewportWire.GONE;
+        if ((Integer) getMode.invoke(lease.task) != FULLSCREEN) return ViewportWire.BUSY;
+        if (!lease.session.park(generation)) return ViewportWire.REJECTED;
+        lease.visual.setEmpty();
+        // prepareSurfaces clears the shadow in the native exit transaction.
+        return ViewportWire.APPLIED;
+    }
+
+    private int stop(Object lock, IBinder token, IBinder owner, long generation) {
+        Lease lease = leases.get(token);
+        if (lease == null || !lease.owner.equals(owner)) return ViewportWire.GONE;
+        if (!lease.session.release(generation)) return ViewportWire.REJECTED;
+        return finishRelease(lock, token, lease, 0);
     }
 
     private void releaseOwner(Object lock, IBinder token, IBinder owner) {
         synchronized (lock) {
             Lease lease = leases.get(token);
-            if (lease == null || !lease.owner.equals(owner)) {
-                return;
+            if (lease != null && lease.owner.equals(owner)) {
+                stop(lock, token, owner, lease.session.generation());
             }
-            leases.remove(token);
-            removeTaskShadow(lease);
-            try {
-                if (!lease.visual.isEmpty() && ownsFreeformTask(lease)) {
-                    setAlwaysOnTop.invoke(lease.task, false);
-                    setTaskBounds.invoke(lease.task, new Object[]{null});
-                    setTaskMode.invoke(lease.task, FULLSCREEN);
-                    Object surface = getSurface.invoke(lease.task);
-                    if (validSurface(surface)) {
-                        Object tx = transaction.newInstance();
-                        try {
-                            position.invoke(tx, surface, 0f, 0f);
-                            scale.invoke(tx, surface, 1f, 1f);
-                            crop.invoke(tx, surface, -1, -1);
-                            cornerRadius.invoke(tx, surface, 0f);
-                            apply.invoke(tx);
-                        } finally {
-                            closeTransaction(tx);
-                        }
+        }
+    }
+
+    // Called with the WM lock. Do not drop ownership until rollback has actually succeeded.
+    private int finishRelease(Object lock, IBinder token, Lease lease, int attempt) {
+        if (leases.get(token) != lease) return ViewportWire.GONE;
+        if (lease.releaseScheduled) return ViewportWire.BUSY;
+        try {
+            if (restoreTask(token, lease)) {
+                leases.remove(token, lease);
+                if (lease.owner.isBinderAlive()) {
+                    try {
+                        lease.owner.unlinkToDeath(lease.death, 0);
+                    } catch (RuntimeException ignored) {
+                        // The owner can die between isBinderAlive and unlink.
                     }
                 }
-            } catch (ReflectiveOperationException | RuntimeException failure) {
-                Log.w(TAG, "VIEWPORT_OWNER_RELEASE_FAILED", failure);
+                return ViewportWire.APPLIED;
             }
+        } catch (ReflectiveOperationException | RuntimeException failure) {
+            if (attempt == 0) Log.w(TAG, "VIEWPORT_RELEASE_RETRY", failure);
+        }
+        if (attempt >= 24) {
+            Log.w(TAG, "VIEWPORT_RELEASE_PENDING generation=" + lease.session.generation());
+            return ViewportWire.BUSY;
+        }
+        lease.releaseScheduled = true;
+        main.postDelayed(() -> {
+            synchronized (lock) {
+                lease.releaseScheduled = false;
+                finishRelease(lock, token, lease, attempt + 1);
+            }
+        }, Math.min(200, 16L << Math.min(4, attempt)));
+        return ViewportWire.BUSY;
+    }
+
+    private boolean restoreTask(IBinder token, Lease lease) throws ReflectiveOperationException {
+        Object task = lease.task;
+        if (fromBinder.invoke(null, token) != task || !taskDisplayArea.isInstance(getParent.invoke(task))
+                || taskUser.getInt(task) != 0 || (Integer) getDisplayId.invoke(getDisplayContent.invoke(task)) != 0) {
+            return true;
+        }
+        if (!lease.session.restoreOnRelease() && !lease.hasTaskShadow) return true;
+        int mode = (Integer) getMode.invoke(task);
+        if (mode != FREEFORM && mode != FULLSCREEN) return true;
+        if (mode == FREEFORM && !lease.session.restoreOnRelease()) return true;
+        if (nativeOwnsSurface(task)) return false;
+        if (mode == FREEFORM) {
+            // Only an active, still-owned freeform needs emergency normalization.
+            lease.resetSurface = true;
+            setAlwaysOnTop.invoke(task, false);
+            setTaskBounds.invoke(task, new Object[]{null});
+            setTaskMode.invoke(task, FULLSCREEN);
+            if ((Integer) getMode.invoke(task) != FULLSCREEN || nativeOwnsSurface(task)) return false;
+        }
+        if (!lease.resetSurface && !lease.hasTaskShadow) return true;
+        Object surface = getSurface.invoke(task);
+        if (!validSurface(surface)) return true;
+        Object tx = transaction.newInstance();
+        try {
+            if (lease.hasTaskShadow) clearTaskShadow(lease, tx);
+            if (lease.resetSurface) {
+                position.invoke(tx, surface, 0f, 0f);
+                scale.invoke(tx, surface, 1f, 1f);
+                crop.invoke(tx, surface, -1, -1);
+                cornerRadius.invoke(tx, surface, 0f);
+            }
+            apply.invoke(tx);
+            lease.hasTaskShadow = false;
+            return true;
+        } finally {
+            closeTransaction(tx);
         }
     }
 

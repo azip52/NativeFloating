@@ -1,18 +1,15 @@
 # NativeFloating 开发交接
 
-当前开发分支为 `fix/float-swap-and-control-layout`。最新应用代码是标签 **`1.0-dev.4`**，提交 `90eda73`，版本码 `25`。分支上的后续文档提交沿用这份 APK。要继续开发请检出该分支。`main` 上的标签 `1.0` 对应此前的阶段验收基线，当时 APK 内的版本名仍为 `0.2-dev.3`。[开发版代码](https://github.com/azip52/NativeFloating/tree/1.0-dev.4) · [阶段基线](https://github.com/azip52/NativeFloating/tree/1.0)
+开发统一在 `main`，当前版本为 **1.1-dev.1 / 26**。对照基线为 [1.0-dev.4 / 25](https://github.com/azip52/NativeFloating/tree/1.0-dev.4)，对应 [Actions #33](https://github.com/azip52/NativeFloating/actions/runs/51772467620)。基线运动阴影已通过验收。528 个录屏帧中有 294 个运动帧，未见独立投影脱离。
 
 ## 接手后的第一项测试
 
-**待验收的是运动中的整窗阴影。** 在 `1.0-dev.4` 上检查拖动、缩放和退出时的窗口边缘及两个白色底角。`1.0-dev.3` 的顶栏与静态阴影已经实机检查。用户随后看到了运动中的阴影短暂脱离，旧版录屏也捕获了这个现象。
+先验证受管任务的创建、收起、恢复、交换、最大化和关闭。核对 `VIEWPORT_SERVER_READY`、`QUICKSTEP_READY`，并检查每次操作的 `op`、`generation` 和最终任务模式。桌面和系统框架要加载同一个版本的 v4 协议。
 
-1. **接回设备。** 两次代码构建均通过。已核对安装回执 `1.0-dev.4 / 25`，已执行自动重启并提示用户解锁。交接时的 ADB 列表为空，新版启动标记和实拍结果尚未取得。接回后先核对当前版本、启动和解锁状态，查看 `VIEWPORT_SERVER_READY`、`QUICKSTEP_READY` 和首次建窗的 `VIEWPORT_ATTACHED`。[构建 #32](https://github.com/azip52/NativeFloating/actions/runs/51772467553) · [构建及产物 #33](https://github.com/azip52/NativeFloating/actions/runs/51772467620)
-2. **复现原动作。** 用 VLC 在全屏播放浅灰色测试片，将信息浮窗置于画面中央。录一段包含左下角放大、顶部横条左右往返、右下角缩小再放大的连续操作。让尺寸经过顶栏显隐边界。再让横屏 VLC 自身进入浮窗，覆盖拖动、收起、还原和最大化。用播放器内的方向设置重现横屏，保留桌面默认的旋转策略。
-3. **判定画面。** 在明亮背景上慢放，查看启动、改变方向、松手、收起和退出前后的连续帧。先确认阴影可见，再看下缘及左右弧线外侧是否持续贴合。退出后桌面应干净。窄窗应只余两个缩放控件，重新放宽恢复六个控件。若出现异常，记录操作、帧序号和对应任务日志。原生降级路径有单独的 `VIEWPORT_NATIVE_PATH` 或 `VIEWPORT_NATIVE_FALLBACK` 标记。
-
-旧版独立覆盖窗口名为 `NativeFloating shadow`。`1.0-dev.4` 在 `ViewportServer.setPresentation` 同一笔事务里设置位置、缩放、裁切、圆角及 `setShadowRadius`（14 dp）。底角白弧的外缘与圆角对齐，触摸热区沿用旧尺寸。新版只应查到 `NativeFloating controls` 控件窗口。遇到残影时检查 `clearTaskShadow`、`removeTaskShadow`、`releaseOwner` 和 `VIEWPORT_SHADOW_RELEASE_FAILED`。[任务呈现与清理](app/src/main/java/io/github/azip52/nativefloating/ViewportServer.java) · [底角绘制](app/src/main/java/io/github/azip52/nativefloating/FreeformControls.java)
-
-同一工作区在仓库外的 `work/dev4-shadow/` 留有旧版对照 `dev3-before.mp4` 和 `old-gap.png`。新环境可以按上面的动作重新录制。若复用旧的本机检查脚本，先去掉“存在一个独立阴影窗口”的旧版断言，再按当前屏幕尺寸取触点。上一轮在 VLC 内临时选择过横向。测试结束后恢复原来的“自动（传感器感应）”，清理本轮生成的灰色测试片。
+- `TaskChange` 对照两侧任务和截止时间推进变更。恢复时从 `FREEFORM_MODE_CONFIRMED` 到 `VIEWPORT_ATTACHED` 分别对应模式确认与合成请求成功。后者不保证物理屏幕已经显示。系统侧就绪通知可触发 `VIEWPORT_WAKE`，漏报时有 96 ms 核对。稳定态保留 250 ms 检查。
+- `ViewportSession` 区分捕获、启动、呈现、收起和释放。收起保留快照，过期回调不能移动新一代窗口。交换失败时观察 `FREEFORM_ROLLBACK` 和 `FREEFORM_RECONCILED`。出现 `VIEWPORT_RELEASE_UNCONFIRMED` 必须检查实际任务、图层及输入。任务查询和平台反射绑定在 `TaskPlatform`。
+- 复测竖屏信息应用连续收起、还原和关闭，比较首个可见框、最后可见框、六控件齐全和撤除时刻。基线 12 次恢复的控件延迟中位数为 285 ms，12 次收起及 2 次关闭中 11 次有短暂残留。用 SurfaceFlinger 图层和录像判断，不能仅看客户端成功日志。
+- 使用 VLC 播放本地带时间码彩条，临时选横向。分别检查首次进入、侧边恢复和最大化，对齐 onStop、Received first picture 与视频层可见时间。验收后恢复 VLC 自动感应，清理临时片。
 
 此前桌面首排图标持续重叠的现象，在没有浮窗的 Pixel Launcher 上也能通过全局强制横屏复现。使用默认方向策略时，VLC 回桌面途中曾短暂显示侧转的图标，转场结束后竖屏排列正常。
 
@@ -28,7 +25,7 @@
 | `1.0-dev.1`（22） | 记录 Quickstep 松手时跟踪的任务及已展开任务。 | 横屏首滑已移动 939 px，门槛为 720 px。起手时记录的是信息，VLC 随后获得焦点。同机竖屏重放捕获了 `result=TASK_COUNT`。 |
 | `1.0-dev.2`（23） | 从同一手势的系统转场识别真正退到后台的全屏任务。 | 直接松手与停顿后松手各测一轮，均在首滑收起信息并展开 VLC。详见下文。 |
 | `1.0-dev.3`（24） | 顶栏放不进一行时整体隐藏，放宽后恢复。 | 390 dpi 下的边界单测为 353 px 隐藏、354 px 显示。实机在竖屏桌面和横屏播放器上都观察到窄窗只余两角。点按原顶栏位置能打开信息应用的搜索页。独立绘制的阴影在运动中出现短暂分离。 |
-| `1.0-dev.4`（25） | 任务表面直接投影，移除独立阴影窗口并在退出时清理投影。 | Actions、APK 版本和安装已核对，动态视觉结果待上方真机步骤确认。 |
+| `1.0-dev.4`（25） | 任务表面直接投影，移除独立阴影窗口并在退出时清理投影。 | 运动阴影已通过逐帧验收。恢复闪帧、控件时差和 VLC 重建延迟已记录。 |
 
 开发版从 `1.0-dev.1`（`versionCode=22`）起沿用 `1.0-dev.N`。每个开发版的 Git 标签与 APK 的 `versionName` 同名，`versionCode` 随版本递增。用户指定新版本号时，先更新应用版本，再给对应提交打标签。[版本配置](app/build.gradle.kts)
 

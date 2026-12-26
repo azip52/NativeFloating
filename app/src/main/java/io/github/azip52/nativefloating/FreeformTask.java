@@ -4,10 +4,8 @@ import android.app.KeyguardManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.pm.PackageManager;
-import android.content.res.Configuration;
 import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
-import android.os.Binder;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -20,9 +18,10 @@ import android.view.Choreographer;
 import android.view.WindowManager;
 import android.view.WindowMetrics;
 
-import java.lang.reflect.Constructor;
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
+import io.github.azip52.nativefloating.TaskChange.Action;
+import io.github.azip52.nativefloating.TaskChange.State;
+import io.github.azip52.nativefloating.TaskChange.Step;
+
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -35,11 +34,11 @@ final class FreeformTask {
     private static final int STANDARD_ACTIVITY = 1;
     private static final int TRANSIT_CHANGE = 6;
     private static final int DEFAULT_DISPLAY = Display.DEFAULT_DISPLAY;
-    private static final int MAX_TASKS = 32;
     private static final int MAX_MANAGED_APPS = 3;
     private static final long REQUEST_LIFETIME_MS = 3_000;
     private static final long CONTROL_REFRESH_MS = 250;
-    private static final long MOVE_INTERVAL_MS = 32;
+    private static final long NAVIGATION_RETRY_MS = 32;
+    private static final long CHANGE_WATCHDOG_MS = 96;
     private static final long NAVIGATION_TIMEOUT_MS = 1_000;
     private static final long VIDEO_HANDOFF_TIMEOUT_MS = 1_200;
     private static final long VIDEO_HANDOFF_POLL_MS = 50;
@@ -49,14 +48,13 @@ final class FreeformTask {
     private static final ComponentName VLC_VIDEO =
             new ComponentName("org.videolan.vlc", "org.videolan.vlc.gui.video.VideoPlayerActivity");
 
-    private final Platform platform;
+    private final TaskPlatform platform;
     private final ViewportWire viewportWire;
-    private final IBinder viewportOwner = new Binder();
+    private long nextChangeId;
     private final int userId;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Consumer<String> log;
     private final Runnable refreshControls = this::refreshControls;
-    private final Runnable applyMove = this::applyMove;
     private final Choreographer.FrameCallback presentFrame = frameTime -> {
         frameScheduled = false;
         presentMove();
@@ -70,7 +68,7 @@ final class FreeformTask {
     private boolean frameScheduled;
 
     FreeformTask(ClassLoader loader, Consumer<String> log) throws ReflectiveOperationException {
-        platform = Platform.resolve(loader);
+        platform = TaskPlatform.resolve(loader);
         ViewportWire wire;
         try {
             wire = new ViewportWire(loader);
@@ -86,12 +84,15 @@ final class FreeformTask {
             long expiresAt, FreeformDock.Position dockPosition, Viewport viewport) {}
 
     private static final class Viewport {
-        boolean captured;
+        final ViewportWire.Client client;
+        int retirement;
+
+        Viewport(ViewportWire.Client client) {
+            this.client = client;
+        }
         boolean active;
-        boolean initialPlacement;
         boolean awaitVideoStop;
         long videoHandoffBy;
-        long readyBy;
         long recoverBy;
         boolean recoveryExitAttempted;
         Rect visual;
@@ -113,31 +114,27 @@ final class FreeformTask {
 
     ClosingTask closingFullscreen(Object task, Context launcher) throws ReflectiveOperationException {
         if (managed == null || !eligible(task, launcher)
-                || isSystemPrompt((ComponentName) platform.topActivity.get(task))) {
+                || isSystemPrompt((ComponentName) platform.topActivity().get(task))) {
             return null;
         }
-        Object token = platform.token.get(task);
+        Object token = platform.token().get(task);
         IBinder binder = token == null ? null : platform.binder(token);
-        return binder == null ? null : new ClosingTask(platform.taskId.getInt(task), binder, expandedTaskId());
+        return binder == null ? null : new ClosingTask(platform.taskId().getInt(task), binder, expandedTaskId());
     }
 
     private record Docked(Request request, Rect windowBounds) {}
 
-    private enum Action { MAXIMIZE, MINIMIZE, CLOSE, RESTORE, CREATE }
-
     private enum Drag { MOVE, LEFT, RIGHT }
 
-    private record Change(Action action, Docked source, Docked target, long expiresAt, Runnable after) {}
+    private record Change(TaskChange operation, Docked source, Docked target, Runnable after) {}
 
     private static final class WindowDrag {
         final Request request;
         final Rect origin;
         final Rect safe;
         final Rect pending;
-        final Rect submitted = new Rect();
         final Drag kind;
         final int portraitWidth;
-        long expiresAt;
         boolean released;
 
         WindowDrag(Request request, Rect origin, Rect safe, Drag kind, int portraitWidth) {
@@ -179,9 +176,9 @@ final class FreeformTask {
             if (!canCreate(launcher, tasks, task)) {
                 return null;
             }
-            ComponentName top = (ComponentName) platform.topActivity.get(task);
+            ComponentName top = (ComponentName) platform.topActivity().get(task);
             String packageName = top.getPackageName();
-            Object token = platform.token.get(task);
+            Object token = platform.token().get(task);
             Rect bounds = platform.bounds(task);
             if (token == null || bounds.isEmpty()) {
                 return null;
@@ -190,17 +187,21 @@ final class FreeformTask {
             if (binder == null || (expectedToken != null && !expectedToken.equals(binder))) {
                 return null;
             }
-            var viewport = new Viewport();
-            Rect captured = viewportWire == null ? null : viewportWire.capture(binder, viewportOwner);
-            if (captured != null && !captured.isEmpty()) {
-                viewport.captured = true;
-                viewport.awaitVideoStop = VLC_VIDEO.equals(top) && captured.width() > captured.height();
-                bounds = captured;
-                log.accept("VIEWPORT_CAPTURED task=" + taskId + " logical=" + bounds.toShortString());
-            } else {
-                log.accept("VIEWPORT_NATIVE_PATH task=" + taskId + " stage=capture");
+            if (viewportWire == null || userId != 0) {
+                log.accept("VIEWPORT_UNAVAILABLE task=" + taskId);
+                return null;
             }
-            Request request = new Request(launcher, taskId, binder, packageName, bounds,
+            var viewport = new Viewport(new ViewportWire.Client(this::onViewportReady));
+            Rect captured = viewportWire.capture(binder, viewport.client);
+            if (captured == null || captured.isEmpty()) {
+                // A lost CAPTURE reply may still have created a lease. Only this owner can release it.
+                viewportWire.send(ViewportWire.STOP, binder, null, viewport.client);
+                log.accept("VIEWPORT_CAPTURE_SKIPPED task=" + taskId);
+                return null;
+            }
+            viewport.awaitVideoStop = VLC_VIDEO.equals(top) && captured.width() > captured.height();
+            log.accept("VIEWPORT_CAPTURED task=" + taskId + " logical=" + captured.toShortString());
+            Request request = new Request(launcher, taskId, binder, packageName, captured,
                     SystemClock.uptimeMillis() + REQUEST_LIFETIME_MS, new FreeformDock.Position(), viewport);
             inFlight = new Entry(request, managed);
             main.postAtTime(() -> abandon(request), request.expiresAt);
@@ -238,7 +239,7 @@ final class FreeformTask {
             pruneDocked(tasks);
             if (change != null || managed != inFlight.previous || windowDrag != null
                     || !sameTask(task, request) || !canCreate(request.launcher, tasks, task)
-                    || !request.packageName.equals(((ComponentName) platform.topActivity.get(task)).getPackageName())
+                    || !request.packageName.equals(((ComponentName) platform.topActivity().get(task)).getPackageName())
                     || !isAtHomeOrOnTask(tasks, request)) {
                 abandon(request);
                 log.accept("FREEFORM_SKIPPED task=" + request.taskId + " reason=task_changed");
@@ -254,7 +255,6 @@ final class FreeformTask {
                 log.accept("FREEFORM_SKIPPED task=" + request.taskId + " reason=display_bounds");
                 return;
             }
-            request.viewport.initialPlacement = true;
             expand(Action.CREATE, tasks, task, new Docked(request, bounds), bounds);
             inFlight = null; // The submitted transaction is now owned by change.
         } catch (ReflectiveOperationException | RuntimeException failure) {
@@ -264,7 +264,7 @@ final class FreeformTask {
     }
 
     private boolean awaitVideoHandoff(Request request, Object task) throws IllegalAccessException {
-        if (!VLC_VIDEO.equals(platform.topActivity.get(task))) {
+        if (!VLC_VIDEO.equals(platform.topActivity().get(task))) {
             abandon(request);
             return false;
         }
@@ -275,7 +275,7 @@ final class FreeformTask {
                     request.expiresAt - CONTROL_REFRESH_MS - VIDEO_HANDOFF_POLL_MS);
             log.accept("VIEWPORT_VIDEO_HANDOFF_WAIT task=" + request.taskId);
         }
-        int result = viewportWire.send(ViewportWire.ENTRY_READY, request.token, null, viewportOwner);
+        int result = viewportWire.send(ViewportWire.ENTRY_READY, request.token, null, request.viewport.client);
         if (result == ViewportWire.APPLIED && now < viewport.videoHandoffBy) {
             log.accept("VIEWPORT_VIDEO_HANDOFF_STOPPED task=" + request.taskId);
             return true;
@@ -315,8 +315,8 @@ final class FreeformTask {
         try {
             List<?> tasks = platform.tasks();
             Object task = platform.find(tasks, request.taskId);
-            if (isOwnedFreeform(task, request) && platform.isVisible.getBoolean(task)
-                    && platform.isFocused.getBoolean(task) && controlsAllowed(request.launcher, tasks)) {
+            if (isOwnedFreeform(task, request) && platform.isVisible().getBoolean(task)
+                    && platform.isFocused().getBoolean(task) && controlsAllowed(request.launcher, tasks)) {
                 return request;
             }
         } catch (ReflectiveOperationException | RuntimeException failure) {
@@ -333,9 +333,9 @@ final class FreeformTask {
             }
             List<?> tasks = platform.tasks();
             Object task = platform.find(tasks, request.taskId);
-            if (isOwnedFreeform(task, request) && platform.isVisible.getBoolean(task)
-                    && !platform.isFocused.getBoolean(task) && controlsAllowed(request.launcher, tasks)) {
-                platform.setFocusedTask.invoke(platform.service(), request.taskId);
+            if (isOwnedFreeform(task, request) && platform.isVisible().getBoolean(task)
+                    && !platform.isFocused().getBoolean(task) && controlsAllowed(request.launcher, tasks)) {
+                platform.setFocusedTask().invoke(platform.service(), request.taskId);
             }
         } catch (ReflectiveOperationException | RuntimeException failure) {
             log.accept("FREEFORM_CONTROL_FOCUS_FAILED task=" + request.taskId + " " + describe(failure));
@@ -364,18 +364,18 @@ final class FreeformTask {
     void shrinkForHome(Request request) {
         if (canRouteNavigation(request)) {
             cancelMove();
-            shrinkForHome(request, SystemClock.uptimeMillis() + NAVIGATION_TIMEOUT_MS);
+            shrinkForHome(request, request.viewport.client.generation, SystemClock.uptimeMillis() + NAVIGATION_TIMEOUT_MS);
         }
     }
 
-    private void shrinkForHome(Request request, long deadline) {
-        if (!canRouteNavigation(request) || windowDrag != null) {
+    private void shrinkForHome(Request request, long generation, long deadline) {
+        if (generation != request.viewport.client.generation || !canRouteNavigation(request) || windowDrag != null) {
             return;
         }
         try {
             List<?> tasks = platform.tasks();
             Object task = platform.find(tasks, request.taskId);
-            if (!isOwnedFreeform(task, request) || !platform.isVisible.getBoolean(task)
+            if (!isOwnedFreeform(task, request) || !platform.isVisible().getBoolean(task)
                     || !controlsAllowed(request.launcher, tasks)) {
                 return;
             }
@@ -390,14 +390,14 @@ final class FreeformTask {
                     logical.width(), logical.height(), safe.width(), safe.height());
             int height = Math.round((float) width * logical.height() / logical.width());
             Rect bounds = new Rect(safe.right - width, safe.top, safe.right, safe.top + height);
-            int result = viewportWire.send(ViewportWire.PRESENT, request.token, bounds, viewportOwner,
+            int result = viewportWire.send(ViewportWire.PRESENT, request.token, bounds, request.viewport.client,
                     managed.controls.pose(bounds));
             if (result == ViewportWire.APPLIED) {
                 request.viewport.visual.set(bounds);
                 main.post(refreshControls);
                 log.accept("FREEFORM_NAVIGATION_HOME task=" + request.taskId + " bounds=" + bounds.toShortString());
             } else if (result == ViewportWire.BUSY && SystemClock.uptimeMillis() < deadline) {
-                main.postDelayed(() -> shrinkForHome(request, deadline), MOVE_INTERVAL_MS);
+                main.postDelayed(() -> shrinkForHome(request, generation, deadline), NAVIGATION_RETRY_MS);
             } else {
                 log.accept("FREEFORM_NAVIGATION_HOME_REJECTED task=" + request.taskId + " status=" + result);
             }
@@ -436,11 +436,11 @@ final class FreeformTask {
             List<?> tasks = platform.tasks();
             Object task = platform.find(tasks, request.taskId);
             if (!sameTask(task, request) || platform.mode(task) != FREEFORM
-                    || !platform.isVisible.getBoolean(task) || !controlsAllowed(request.launcher, tasks)) {
+                    || !platform.isVisible().getBoolean(task) || !controlsAllowed(request.launcher, tasks)) {
                 return false;
             }
             Rect safe = managed.controls.safeBounds();
-            Rect bounds = visualBounds(request, task);
+            Rect bounds = visualBounds(request);
             if (safe.isEmpty() || bounds.isEmpty()) {
                 return false;
             }
@@ -455,69 +455,6 @@ final class FreeformTask {
         }
     }
 
-    private void applyMove() {
-        WindowDrag drag = windowDrag;
-        if (drag == null) {
-            return;
-        }
-        if (managed == null || managed.request != drag.request || change != null) {
-            clearMove();
-            return;
-        }
-        try {
-            List<?> tasks = platform.tasks();
-            Object task = platform.find(tasks, drag.request.taskId);
-            if (!sameTask(task, drag.request) || platform.mode(task) != FREEFORM
-                    || !platform.isVisible.getBoolean(task) || !controlsAllowed(drag.request.launcher, tasks)
-                    || !managed.controls.safeBounds().equals(drag.safe)) {
-                cancelMove();
-                return;
-            }
-            Rect current = platform.bounds(task);
-            if (drag.kind == Drag.MOVE
-                    && (current.width() != drag.origin.width() || current.height() != drag.origin.height())) {
-                cancelMove();
-                return;
-            }
-            if (!drag.submitted.isEmpty()) {
-                if (!current.equals(drag.submitted)) {
-                    if (SystemClock.uptimeMillis() < drag.expiresAt) {
-                        scheduleMove();
-                    } else {
-                        log.accept("FREEFORM_MOVE_NOT_CONFIRMED task=" + drag.request.taskId
-                                + " requested=" + drag.submitted.toShortString()
-                                + " actual=" + current.toShortString());
-                        cancelMove();
-                    }
-                    return;
-                }
-                drag.submitted.setEmpty();
-                managed.controls.show(current);
-                if (windowDrag != drag) {
-                    return;
-                }
-            }
-            if (!current.equals(drag.pending)) {
-                Object transaction = platform.newTransaction.newInstance();
-                platform.setBounds.invoke(transaction, platform.token.get(task), drag.pending);
-                // Shell owns organized task surfaces and positions them through the transition.
-                submit(transaction);
-                drag.submitted.set(drag.pending);
-                drag.expiresAt = SystemClock.uptimeMillis() + CHANGE_TIMEOUT_MS;
-                scheduleMove();
-            } else if (drag.released) {
-                if (!current.equals(drag.origin)) {
-                    log.accept((drag.kind == Drag.MOVE ? "FREEFORM_MOVED" : "FREEFORM_SCALED") + " task=" + drag.request.taskId
-                            + " from=" + drag.origin.toShortString() + " to=" + current.toShortString());
-                }
-                clearMove();
-            }
-        } catch (ReflectiveOperationException | RuntimeException failure) {
-            cancelMove();
-            log.accept("FREEFORM_MOVE_FAILED task=" + drag.request.taskId + " " + describe(failure));
-        }
-    }
-
     private void finishMove(Request request, int dx, int dy, boolean cancelled) {
         WindowDrag drag = windowDrag;
         if (drag == null || drag.request != request) {
@@ -525,6 +462,7 @@ final class FreeformTask {
         }
         if (cancelled) {
             clearMove();
+            main.post(refreshControls);
         } else {
             drag.move(dx, dy);
             drag.released = true;
@@ -533,15 +471,9 @@ final class FreeformTask {
     }
 
     private void scheduleMove() {
-        if (windowDrag != null && windowDrag.request.viewport.visual != null) {
-            if (!frameScheduled) {
-                frameScheduled = true;
-                Choreographer.getInstance().postFrameCallback(presentFrame);
-            }
-            return;
-        }
-        if (!main.hasCallbacks(applyMove)) {
-            main.postDelayed(applyMove, MOVE_INTERVAL_MS);
+        if (windowDrag != null && !frameScheduled) {
+            frameScheduled = true;
+            Choreographer.getInstance().postFrameCallback(presentFrame);
         }
     }
 
@@ -558,7 +490,7 @@ final class FreeformTask {
             return;
         }
         if (!drag.pending.equals(visual)) {
-            int result = viewportWire.send(ViewportWire.PRESENT, request.token, drag.pending, viewportOwner,
+            int result = viewportWire.send(ViewportWire.PRESENT, request.token, drag.pending, request.viewport.client,
                     managed.controls.pose(drag.pending));
             if (result == ViewportWire.BUSY) {
                 if (drag.expiresAt == 0) {
@@ -609,7 +541,6 @@ final class FreeformTask {
             frameScheduled = false;
             Choreographer.getInstance().removeFrameCallback(presentFrame);
         }
-        main.removeCallbacks(applyMove);
     }
 
     private void refreshControls() {
@@ -624,7 +555,7 @@ final class FreeformTask {
         try {
             List<?> tasks = platform.tasks();
             if (!settleChange(tasks)) {
-                main.postDelayed(refreshControls, CONTROL_REFRESH_MS);
+                main.postDelayed(refreshControls, CHANGE_WATCHDOG_MS);
                 return;
             }
             pruneDocked(tasks);
@@ -632,6 +563,13 @@ final class FreeformTask {
             refreshDock(tasks);
         } catch (ReflectiveOperationException | RuntimeException failure) {
             clearMove();
+            if (change != null) {
+                TaskChange op = change.operation;
+                Step step = op.observe(State.UNKNOWN, State.UNKNOWN, SystemClock.uptimeMillis());
+                if (step == Step.RELEASE || step == Step.ROLLBACK) {
+                    reconcile(change, State.UNKNOWN, State.UNKNOWN);
+                }
+            }
             if (managed != null) {
                 managed.controls.hide();
             }
@@ -639,7 +577,7 @@ final class FreeformTask {
                 dock.hide();
             }
             log.accept("FREEFORM_CONTROLS_FAILED " + describe(failure));
-            main.postDelayed(refreshControls, CHANGE_TIMEOUT_MS);
+            main.postDelayed(refreshControls, change != null ? CHANGE_WATCHDOG_MS : CONTROL_REFRESH_MS);
             return;
         }
         if (managed != null || !docked.isEmpty() || change != null) {
@@ -653,84 +591,86 @@ final class FreeformTask {
         }
         Request request = managed.request;
         Object task = platform.find(tasks, request.taskId);
+        if (task == null && stateOf(null, request) == State.UNKNOWN) {
+            clearMove();
+            managed.controls.hide();
+            return;
+        }
         if (!sameTask(task, request) || platform.mode(task) != FREEFORM) {
             releaseControls();
             stopViewport(request);
             clearAlwaysOnTop(task, request);
             return;
         }
-        if (!platform.isVisible.getBoolean(task) || !controlsAllowed(request.launcher, tasks)) {
+        if (!platform.isVisible().getBoolean(task) || !controlsAllowed(request.launcher, tasks)) {
             clearMove();
             managed.controls.hide();
             return;
         }
         if (windowDrag != null) {
-            return;
+            if (windowDrag.safe.equals(managed.controls.safeBounds())) return;
+            cancelMove();
         }
         try {
-            if (request.viewport.visual != null) {
-                Viewport viewport = request.viewport;
-                Rect safe = managed.controls.safeBounds();
-                Rect visual = viewport.visual;
-                Rect target = visual;
-                if (!safe.isEmpty() && !safe.contains(visual)) {
-                    Rect fitted = viewport.initialPlacement
-                            ? initialBounds(request) : fitBounds(request.originalBounds, visual, safe);
-                    if (!fitted.isEmpty()) {
-                        target = fitted;
-                    }
+            if (request.viewport.visual == null) throw new IllegalStateException("Missing viewport");
+            Viewport viewport = request.viewport;
+            Rect safe = managed.controls.safeBounds();
+            Rect visual = viewport.visual;
+            Rect target = visual;
+            if (!safe.isEmpty() && !safe.contains(visual)) {
+                Rect fitted = fitBounds(request.originalBounds, visual, safe);
+                if (!fitted.isEmpty()) {
+                    target = fitted;
                 }
-                Rect actual = platform.bounds(task);
-                boolean sizeDrift = actual.width() != request.originalBounds.width()
-                        || actual.height() != request.originalBounds.height();
-                long now = SystemClock.uptimeMillis();
-                if (viewport.active && sizeDrift && viewport.recoverBy == 0) {
-                    viewport.recoverBy = now + CHANGE_TIMEOUT_MS;
-                    log.accept("VIEWPORT_SIZE_DRIFT task=" + request.taskId + " native=" + actual.toShortString()
-                            + " logical=" + request.originalBounds.toShortString() + " visual=" + visual.toShortString());
+            }
+            Rect actual = platform.bounds(task);
+            boolean sizeDrift = actual.width() != request.originalBounds.width()
+                    || actual.height() != request.originalBounds.height();
+            long now = SystemClock.uptimeMillis();
+            if (viewport.active && sizeDrift && viewport.recoverBy == 0) {
+                viewport.recoverBy = now + CHANGE_TIMEOUT_MS;
+                log.accept("VIEWPORT_SIZE_DRIFT task=" + request.taskId + " native=" + actual.toShortString()
+                        + " logical=" + request.originalBounds.toShortString() + " visual=" + visual.toShortString());
+            }
+            boolean recovering = viewport.recoverBy != 0;
+            if (!viewport.active || recovering || !target.equals(visual)) {
+                if (viewport.recoveryExitAttempted && sizeDrift) {
+                    // A submitted exit normally reaches settleChange before this refresh.
+                    // If Shell refused it, hand the task back without an orphan overlay.
+                    releaseControls();
+                    stopViewport(request);
+                    clearAlwaysOnTop(task, request);
+                    log.accept("VIEWPORT_RECOVERY_RELEASED task=" + request.taskId);
+                    return;
                 }
-                boolean recovering = viewport.recoverBy != 0;
-                if (!viewport.active || recovering || !target.equals(visual)) {
-                    if (viewport.recoveryExitAttempted && sizeDrift) {
-                        // A submitted exit normally reaches settleChange before this refresh.
-                        // If Shell refused it, hand the task back without an orphan overlay.
-                        releaseControls();
-                        stopViewport(request);
-                        clearAlwaysOnTop(task, request);
-                        log.accept("VIEWPORT_RECOVERY_RELEASED task=" + request.taskId);
-                        return;
+                int result = managed.controls.isAttached()
+                        ? viewportWire.send(ViewportWire.PRESENT, request.token, target, request.viewport.client,
+                                managed.controls.pose(target))
+                        : viewportWire.send(ViewportWire.PRESENT, request.token, target, request.viewport.client);
+                if (result != ViewportWire.APPLIED) {
+                    if (recovering && now >= viewport.recoverBy && !viewport.recoveryExitAttempted) {
+                        viewport.recoveryExitAttempted = true;
+                        managed.controls.hide();
+                        Action exit = platform.isFocused().getBoolean(task) ? Action.MAXIMIZE : Action.CLOSE;
+                        boolean submitted = leaveWindow(request, exit, null);
+                        log.accept("VIEWPORT_RECOVERY_EXIT task=" + request.taskId + " submitted=" + submitted);
+                    } else if (!viewport.active && viewport.recoverBy == 0) {
+                        viewport.recoverBy = now + CHANGE_TIMEOUT_MS;
                     }
-                    int result = managed.controls.isAttached()
-                            ? viewportWire.send(ViewportWire.PRESENT, request.token, target, viewportOwner,
-                                    managed.controls.pose(target))
-                            : viewportWire.send(ViewportWire.PRESENT, request.token, target, viewportOwner);
-                    if (result != ViewportWire.APPLIED) {
-                        if (recovering && now >= viewport.recoverBy && !viewport.recoveryExitAttempted) {
-                            viewport.recoveryExitAttempted = true;
-                            managed.controls.hide();
-                            Action exit = platform.isFocused.getBoolean(task) ? Action.MAXIMIZE : Action.CLOSE;
-                            boolean submitted = leaveWindow(request, exit, null);
-                            log.accept("VIEWPORT_RECOVERY_EXIT task=" + request.taskId + " submitted=" + submitted);
-                        } else if (!viewport.active && now >= viewport.readyBy) {
-                            visual.set(target);
-                            fallbackViewport(request, task);
-                        }
-                        return;
-                    }
-                    if (!viewport.active || recovering) {
-                        log.accept((recovering ? "VIEWPORT_RECOVERED" : "VIEWPORT_ATTACHED") + " task=" + request.taskId
-                                + " visual=" + target.toShortString());
-                    }
-                    visual.set(target);
-                    viewport.active = true;
-                    viewport.initialPlacement = false;
-                    viewport.recoverBy = 0;
-                    viewport.recoveryExitAttempted = false;
+                    return;
                 }
+                if (!viewport.active || recovering) {
+                    log.accept((recovering ? "VIEWPORT_RECOVERED" : "VIEWPORT_ATTACHED") + " task=" + request.taskId
+                            + " visual=" + target.toShortString());
+                }
+                visual.set(target);
+                viewport.active = true;
+                viewport.recoverBy = 0;
+                viewport.recoveryExitAttempted = false;
             }
             // Persist the final composited frame in WindowManager so a relayout
             // keeps the overlay surfaces and their input windows at the same coordinates.
-            if (managed.controls.show(visualBounds(request, task))) {
+            if (managed.controls.show(visualBounds(request))) {
                 log.accept("FREEFORM_CONTROLS_SHOWN task=" + request.taskId);
             }
         } catch (RuntimeException failure) {
@@ -772,9 +712,10 @@ final class FreeformTask {
         while (iterator.hasNext()) {
             Request request = iterator.next().request;
             Object task = platform.find(tasks, request.taskId);
-            boolean fullscreen = sameTask(task, request) && platform.isRunning.getBoolean(task)
+            if (task == null && stateOf(null, request) == State.UNKNOWN) continue;
+            boolean fullscreen = sameTask(task, request) && platform.isRunning().getBoolean(task)
                     && platform.mode(task) == FULLSCREEN;
-            boolean foreground = fullscreen && platform.isFocused.getBoolean(task) && platform.isVisible.getBoolean(task);
+            boolean foreground = fullscreen && platform.isFocused().getBoolean(task) && platform.isVisible().getBoolean(task);
             if (!fullscreen || foreground) {
                 if (foreground) {
                     log.accept("FREEFORM_DOCK_FOREGROUNDED task=" + request.taskId);
@@ -790,13 +731,13 @@ final class FreeformTask {
             return false;
         }
         for (Object task : tasks) {
-            if (!platform.isFocused.getBoolean(task)) {
+            if (!platform.isFocused().getBoolean(task)) {
                 continue;
             }
-            if (platform.userId.getInt(task) != userId) {
+            if (platform.userId().getInt(task) != userId) {
                 return false;
             }
-            ComponentName activity = (ComponentName) platform.topActivity.get(task);
+            ComponentName activity = (ComponentName) platform.topActivity().get(task);
             if (activity == null || isSystemPrompt(activity)) {
                 return false;
             }
@@ -826,13 +767,13 @@ final class FreeformTask {
             Object task = platform.find(tasks, request.taskId);
             if (!canOrganize(request.launcher) || !controlsAllowed(request.launcher, tasks)
                     || !isOwnedFreeform(task, request)
-                    || !platform.isVisible.getBoolean(task)) {
+                    || !platform.isVisible().getBoolean(task)) {
                 return false;
             }
-            Object transaction = platform.newTransaction.newInstance();
-            var source = new Docked(request, visualBounds(request, task));
+            Object transaction = platform.newTransaction().newInstance();
+            var source = new Docked(request, visualBounds(request));
             setTaskMode(transaction, task, FULLSCREEN, null, action == Action.MAXIMIZE);
-            startChange(action, source, null, transaction, after);
+            startChange(action, source, null, transaction, after, null, null);
             return true;
         } catch (ReflectiveOperationException | RuntimeException failure) {
             log.accept("FREEFORM_" + action + "_FAILED task=" + request.taskId + " " + describe(failure));
@@ -842,7 +783,7 @@ final class FreeformTask {
 
     private void restore(int taskId) {
         Docked target = docked.get(taskId);
-        if (target == null || change != null || inFlight != null) {
+        if (target == null || change != null || inFlight != null || windowDrag != null) {
             return;
         }
         Request request = target.request;
@@ -865,159 +806,225 @@ final class FreeformTask {
 
     private void expand(Action action, List<?> tasks, Object task, Docked target, Rect bounds)
             throws ReflectiveOperationException {
-        Object transaction = platform.newTransaction.newInstance();
+        Object transaction = platform.newTransaction().newInstance();
         Docked source = null;
         if (managed != null) {
             Request previous = managed.request;
             Object oldTask = platform.find(tasks, previous.taskId);
-            source = new Docked(previous, visualBounds(previous, oldTask));
+            source = new Docked(previous, visualBounds(previous));
             setTaskMode(transaction, oldTask, FULLSCREEN, null, false);
         }
-        setFreeform(transaction, task, target.request, bounds);
-        startChange(action, source, target, transaction, null);
+        startChange(action, source, target, transaction, null, task, bounds);
     }
 
-    private void startChange(Action action, Docked source, Docked target, Object transaction, Runnable after)
-            throws ReflectiveOperationException {
-        submit(transaction);
-        cancelMove();
-        change = new Change(action, source, target, SystemClock.uptimeMillis() + CHANGE_TIMEOUT_MS, after);
-        main.post(refreshControls);
+    private void startChange(Action action, Docked source, Docked target, Object transaction, Runnable after,
+            Object task, Rect bounds) {
+        var operation = new TaskChange(++nextChangeId, action, SystemClock.uptimeMillis() + CHANGE_TIMEOUT_MS);
+        change = new Change(operation, source, target, after);
         int taskId = target == null ? source.request.taskId : target.request.taskId;
-        log.accept("FREEFORM_" + action + "_REQUEST task=" + taskId);
+        try {
+            cancelMove();
+            if (target != null) setFreeform(transaction, task, target.request, bounds, operation.id);
+            // Retire the old input windows before Shell can move the task away from them.
+            // Keep managed until reconciliation, so a refused WCT can reattach its controls.
+            if (source != null && managed != null) managed.controls.hide();
+            submit(transaction);
+            log.accept("FREEFORM_" + action + "_REQUEST task=" + taskId + " op=" + operation.id);
+        } catch (ReflectiveOperationException | RuntimeException failure) {
+            // A remote failure can follow an accepted WCT. Keep both tokens until we observe the result.
+            log.accept("FREEFORM_SUBMIT_UNCERTAIN op=" + operation.id + " " + describe(failure));
+        } finally {
+            main.post(refreshControls);
+        }
+    }
+
+    private void onViewportReady(ViewportWire.Client client, long generation) {
+        main.post(() -> {
+            Change pending = change;
+            if (pending != null && !pending.operation.rollingBack() && pending.target != null
+                    && pending.target.request.viewport.client == client && generation == client.generation) {
+                log.accept("VIEWPORT_WAKE op=" + pending.operation.id);
+                refreshControls();
+            }
+        });
+    }
+
+    private State stateOf(Object task, Request request) throws ReflectiveOperationException {
+        if (request == null) return State.NONE;
+        if (task == null) {
+            int status = viewportWire.send(ViewportWire.PROBE, request.token, null, request.viewport.client);
+            return status == ViewportWire.GONE ? State.GONE : State.UNKNOWN;
+        }
+        if (!sameTask(task, request) || !platform.isRunning().getBoolean(task)) return State.GONE;
+        if (platform.userId().getInt(task) != userId || platform.displayId().getInt(task) != DEFAULT_DISPLAY) {
+            return State.EXTERNAL;
+        }
+        int mode = platform.mode(task);
+        if (mode == FREEFORM) return State.FLOATING;
+        if (mode != FULLSCREEN) return State.EXTERNAL;
+        return platform.isFocused().getBoolean(task) ? State.FOREGROUND : State.BACKGROUND;
     }
 
     private boolean settleChange(List<?> tasks) throws ReflectiveOperationException {
         Change pending = change;
-        if (pending == null) {
-            return true;
-        }
-        Docked source = pending.source;
-        Docked target = pending.target;
-        Object oldTask = source == null ? null : platform.find(tasks, source.request.taskId);
-        Object newTask = target == null ? null : platform.find(tasks, target.request.taskId);
-        boolean oldValid = source != null && sameTask(oldTask, source.request);
-        boolean targetValid = target != null && sameTask(newTask, target.request);
-        boolean oldFullscreen = oldValid && platform.mode(oldTask) == FULLSCREEN;
-        boolean docking = pending.action == Action.MINIMIZE || target != null;
-        boolean sourceSettled = oldFullscreen && (!docking || !platform.isFocused.getBoolean(oldTask));
-        boolean targetFreeform = targetValid && platform.mode(newTask) == FREEFORM;
-        if ((!oldValid || sourceSettled) && (target == null || targetFreeform)) {
-            change = null;
-            releaseControls();
-            if (oldFullscreen && docking) {
-                docked.put(source.request.taskId, source);
-                if (target != null) {
-                    log.accept("FREEFORM_MINIMIZED task=" + source.request.taskId + " next=" + target.request.taskId);
-                }
-            } else if (source != null) {
-                stopViewport(source.request);
-            }
-            if (targetFreeform) {
-                docked.remove(target.request.taskId);
-                attachControls(target.request, newTask);
-            }
-            log.accept(switch (pending.action) {
-                case MAXIMIZE -> "FREEFORM_MAXIMIZED task=" + source.request.taskId;
-                case MINIMIZE -> "FREEFORM_MINIMIZED task=" + source.request.taskId;
-                case CLOSE -> "FREEFORM_CLOSED task=" + source.request.taskId;
-                case RESTORE -> "FREEFORM_RESTORED task=" + target.request.taskId;
-                case CREATE -> "FREEFORM_ENTERED task=" + target.request.taskId
-                        + " bounds=" + platform.bounds(newTask).toShortString()
-                        + " alwaysOnTop=" + platform.alwaysOnTop(newTask);
-            });
-            if (pending.after != null) {
-                main.post(pending.after);
-            }
-            return true;
-        }
-        if (SystemClock.uptimeMillis() < pending.expiresAt) {
+        if (pending == null) return true;
+        TaskChange op = pending.operation;
+        Request source = pending.source == null ? null : pending.source.request;
+        Request target = pending.target == null ? null : pending.target.request;
+        Object oldTask = source == null ? null : platform.find(tasks, source.taskId);
+        Object newTask = target == null ? null : platform.find(tasks, target.taskId);
+        State oldState = stateOf(oldTask, source);
+        State newState = stateOf(newTask, target);
+        Step next = op.observe(oldState, newState, SystemClock.uptimeMillis());
+        if (next == Step.WAIT) return false;
+        if (next == Step.ROLLBACK) {
+            rollback(pending, oldTask, newTask, oldState, newState);
             return false;
         }
-        change = null;
-        log.accept("FREEFORM_" + pending.action + "_NOT_CONFIRMED");
-        if (target != null && targetFreeform && oldValid) {
-            Object rollback = platform.newTransaction.newInstance();
-            setTaskMode(rollback, newTask, FULLSCREEN, null, false);
-            submit(rollback);
+        if (op.rollingBack() || next == Step.RELEASE) {
+            reconcile(pending, oldState, newState);
+            return true;
         }
-        if (pending.action == Action.CREATE) {
-            stopViewport(target.request);
+        if (next == Step.PRESENT) {
+            if (op.markModeConfirmed()) log.accept("FREEFORM_MODE_CONFIRMED task=" + target.taskId + " op=" + op.id);
+            if (!platform.isVisible().getBoolean(newTask) || !controlsAllowed(target.launcher, tasks)) return false;
+            Viewport view = target.viewport;
+            if (view.visual == null) return false;
+            if (op.action == Action.CREATE) {
+                Rect initial = initialBounds(target);
+                if (!initial.isEmpty()) view.visual.set(initial);
+            }
+            int result = viewportWire.send(ViewportWire.PRESENT, target.token, view.visual, view.client);
+            if (result != ViewportWire.APPLIED) return false;
+            view.active = true;
+            log.accept("VIEWPORT_ATTACHED task=" + target.taskId + " visual=" + view.visual.toShortString()
+                    + " op=" + op.id);
         }
-        if (target != null && oldFullscreen) {
-            docked.put(source.request.taskId, source);
-            releaseControls();
-            Object rollback = platform.newTransaction.newInstance();
-            Rect bounds = restoredBounds(source);
-            if (!bounds.isEmpty()) {
-                setFreeform(rollback, oldTask, source.request, bounds);
-                startChange(Action.RESTORE, null, source, rollback, null);
-                return false;
+        releaseControls();
+        if (source != null) {
+            if (oldState == State.BACKGROUND && op.docksSource()) {
+                docked.put(source.taskId, pending.source);
+                parkViewport(source);
+                if (target != null) log.accept("FREEFORM_MINIMIZED task=" + source.taskId + " next=" + target.taskId);
+            } else {
+                stopViewport(source);
             }
         }
+        if (target != null) {
+            docked.remove(target.taskId);
+            attachControls(target, newTask);
+        }
+        change = null;
+        if (target != null && managed == null) return true;
+        log.accept((switch (op.action) {
+            case MAXIMIZE -> "FREEFORM_MAXIMIZED task=" + source.taskId;
+            case MINIMIZE -> "FREEFORM_MINIMIZED task=" + source.taskId;
+            case CLOSE -> "FREEFORM_CLOSED task=" + source.taskId;
+            case RESTORE -> "FREEFORM_RESTORED task=" + target.taskId;
+            case CREATE -> "FREEFORM_ENTERED task=" + target.taskId;
+        }) + " op=" + op.id);
+        if (pending.after != null && oldState == State.BACKGROUND) main.post(pending.after);
         return true;
     }
 
-    private void setFreeform(Object transaction, Object task, Request request, Rect visual)
-            throws ReflectiveOperationException {
-        if (request.viewport.captured
-                && viewportWire.send(ViewportWire.START, request.token, visual, viewportOwner)
-                == ViewportWire.APPLIED) {
-            request.viewport.visual = new Rect(visual);
-            request.viewport.active = false;
-            request.viewport.recoverBy = 0;
-            request.viewport.recoveryExitAttempted = false;
-            request.viewport.readyBy = SystemClock.uptimeMillis() + CHANGE_TIMEOUT_MS;
-            log.accept("VIEWPORT_REQUEST task=" + request.taskId
-                    + " logical=" + request.originalBounds.toShortString() + " visual=" + visual.toShortString());
-            setTaskMode(transaction, task, FREEFORM, request.originalBounds, true);
-        } else {
-            if (request.viewport.captured) {
-                log.accept("VIEWPORT_NATIVE_PATH task=" + request.taskId + " stage=start");
+    private void rollback(Change pending, Object oldTask, Object newTask, State oldState, State newState) {
+        TaskChange op = pending.operation;
+        op.beginRollback(SystemClock.uptimeMillis() + CHANGE_TIMEOUT_MS);
+        log.accept("FREEFORM_ROLLBACK op=" + op.id + " source=" + oldState + " target=" + newState);
+        try {
+            boolean restoreOld = oldState == State.BACKGROUND || oldState == State.FOREGROUND;
+            if (!restoreOld && newState != State.FLOATING) return;
+            Object tx = platform.newTransaction().newInstance();
+            if (newState == State.FLOATING) setTaskMode(tx, newTask, FULLSCREEN, null, false);
+            if (restoreOld && canOrganize(pending.source.request.launcher)) {
+                Rect bounds = restoredBounds(pending.source);
+                if (!bounds.isEmpty()) setFreeform(tx, oldTask, pending.source.request, bounds, op.id);
             }
-            stopViewport(request);
-            setTaskMode(transaction, task, FREEFORM, visual, true);
+            submit(tx);
+        } catch (ReflectiveOperationException | RuntimeException failure) {
+            log.accept("FREEFORM_ROLLBACK_UNCERTAIN op=" + op.id + " " + describe(failure));
         }
     }
 
-    private Rect visualBounds(Request request, Object task) throws ReflectiveOperationException {
-        return request.viewport.visual == null ? platform.bounds(task) : new Rect(request.viewport.visual);
+    private void reconcile(Change pending, State oldState, State newState) {
+        if (pending.target != null) {
+            Request target = pending.target.request;
+            if (pending.operation.action == Action.RESTORE && newState == State.BACKGROUND) {
+                parkViewport(target);
+            } else {
+                docked.remove(target.taskId);
+                stopViewport(target);
+            }
+        }
+        if (pending.source != null && oldState != State.FLOATING) {
+            releaseControls();
+            Request source = pending.source.request;
+            if (oldState == State.BACKGROUND && pending.operation.docksSource()) {
+                docked.put(source.taskId, pending.source);
+                parkViewport(source);
+            } else {
+                stopViewport(source);
+            }
+        }
+        log.accept("FREEFORM_RECONCILED op=" + pending.operation.id + " source=" + oldState + " target=" + newState);
+        change = null;
+    }
+
+    private void setFreeform(Object tx, Object task, Request request, Rect visual, long operation)
+            throws ReflectiveOperationException {
+        Viewport view = request.viewport;
+        view.retirement++;
+        view.client.generation++;
+        if (viewportWire.send(ViewportWire.START, request.token, visual, view.client) != ViewportWire.APPLIED) {
+            throw new IllegalStateException("Viewport activation refused");
+        }
+        view.visual = new Rect(visual);
+        view.active = false;
+        view.recoverBy = 0;
+        view.recoveryExitAttempted = false;
+        log.accept("VIEWPORT_REQUEST task=" + request.taskId + " logical=" + request.originalBounds.toShortString()
+                + " visual=" + visual.toShortString() + " op=" + operation + " generation=" + view.client.generation);
+        setTaskMode(tx, task, FREEFORM, request.originalBounds, true);
+    }
+
+    private Rect visualBounds(Request request) {
+        return new Rect(request.viewport.visual);
+    }
+
+    private void parkViewport(Request request) {
+        retire(request, ViewportWire.PARK, ++request.viewport.retirement, 0);
     }
 
     private void stopViewport(Request request) {
-        if (request.viewport.captured) {
-            viewportWire.send(ViewportWire.STOP, request.token, null, viewportOwner);
-            request.viewport.captured = false;
-            request.viewport.active = false;
-            request.viewport.visual = null;
-        }
+        retire(request, ViewportWire.STOP, ++request.viewport.retirement, 0);
     }
 
-    private void fallbackViewport(Request request, Object task) {
-        Rect bounds = new Rect(request.viewport.visual);
-        stopViewport(request);
-        try {
-            Object transaction = platform.newTransaction.newInstance();
-            platform.setBounds.invoke(transaction, platform.token.get(task), bounds);
-            submit(transaction);
-            log.accept("VIEWPORT_NATIVE_FALLBACK task=" + request.taskId);
-        } catch (ReflectiveOperationException | RuntimeException failure) {
-            log.accept("VIEWPORT_FALLBACK_FAILED task=" + request.taskId + " " + describe(failure));
+    private void retire(Request request, int command, int ticket, int attempt) {
+        Viewport view = request.viewport;
+        if (ticket != view.retirement) return;
+        int status = viewportWire.send(command, request.token, null, view.client);
+        if (status == ViewportWire.APPLIED || status == ViewportWire.GONE) {
+            view.active = false;
+            view.visual = null;
+            if (attempt > 0) log.accept("VIEWPORT_RELEASE_CONFIRMED task=" + request.taskId);
+        } else if (attempt < 8) {
+            main.postDelayed(() -> retire(request, command, ticket, attempt + 1), Math.min(1000, 32L << attempt));
+        } else {
+            log.accept("VIEWPORT_RELEASE_UNCONFIRMED task=" + request.taskId + " status=" + status);
         }
-        attachControls(request, task);
     }
 
     private void setTaskMode(Object transaction, Object task, int mode, Rect bounds, boolean toFront)
             throws ReflectiveOperationException {
-        Object token = platform.token.get(task);
-        platform.setAlwaysOnTop.invoke(transaction, token, mode == FREEFORM);
-        platform.setWindowingMode.invoke(transaction, token, mode);
-        platform.setBounds.invoke(transaction, token, bounds);
-        platform.reorder.invoke(transaction, token, toFront);
+        Object token = platform.token().get(task);
+        platform.setAlwaysOnTop().invoke(transaction, token, mode == FREEFORM);
+        platform.setWindowingMode().invoke(transaction, token, mode);
+        platform.setBounds().invoke(transaction, token, bounds);
+        platform.reorder().invoke(transaction, token, toFront);
     }
 
     private void submit(Object transaction) throws ReflectiveOperationException {
-        platform.startTransition.invoke(platform.newOrganizer.newInstance(), TRANSIT_CHANGE, transaction);
+        platform.startTransition().invoke(platform.newOrganizer().newInstance(), TRANSIT_CHANGE, transaction);
     }
 
     private void clearAlwaysOnTop(Object task, Request request) {
@@ -1029,9 +1036,9 @@ final class FreeformTask {
             if ((mode != FREEFORM && mode != FULLSCREEN) || !platform.alwaysOnTop(task)) {
                 return;
             }
-            Object transaction = platform.newTransaction.newInstance();
-            platform.setAlwaysOnTop.invoke(transaction, platform.token.get(task), false);
-            platform.applyTransaction.invoke(platform.newOrganizer.newInstance(), transaction);
+            Object transaction = platform.newTransaction().newInstance();
+            platform.setAlwaysOnTop().invoke(transaction, platform.token().get(task), false);
+            platform.applyTransaction().invoke(platform.newOrganizer().newInstance(), transaction);
         } catch (ReflectiveOperationException | RuntimeException failure) {
             log.accept("FREEFORM_LAYER_CLEANUP_FAILED task=" + request.taskId + " " + describe(failure));
         }
@@ -1051,7 +1058,7 @@ final class FreeformTask {
                 || !launcher.getPackageManager().hasSystemFeature(FEATURE_FREEFORM)) {
             return false;
         }
-        return screenAllowsControls(launcher) && !(Boolean) platform.isInLockTaskMode.invoke(platform.service());
+        return screenAllowsControls(launcher) && !(Boolean) platform.isInLockTaskMode().invoke(platform.service());
     }
 
     private static boolean screenAllowsControls(Context launcher) {
@@ -1061,15 +1068,15 @@ final class FreeformTask {
     }
 
     private boolean eligible(Object task, Context launcher) throws ReflectiveOperationException {
-        if (task == null || platform.userId.getInt(task) != userId
-                || platform.displayId.getInt(task) != DEFAULT_DISPLAY
+        if (task == null || platform.userId().getInt(task) != userId
+                || platform.displayId().getInt(task) != DEFAULT_DISPLAY
                 || platform.mode(task) != FULLSCREEN
-                || (Integer) platform.getActivityType.invoke(task) != STANDARD_ACTIVITY
-                || !platform.isRunning.getBoolean(task) || !platform.isResizeable.getBoolean(task)
-                || !platform.supportsMultiWindow.getBoolean(task)) {
+                || (Integer) platform.getActivityType().invoke(task) != STANDARD_ACTIVITY
+                || !platform.isRunning().getBoolean(task) || !platform.isResizeable().getBoolean(task)
+                || !platform.supportsMultiWindow().getBoolean(task)) {
             return false;
         }
-        ComponentName top = (ComponentName) platform.topActivity.get(task);
+        ComponentName top = (ComponentName) platform.topActivity().get(task);
         return top != null && !launcher.getPackageName().equals(top.getPackageName());
     }
 
@@ -1077,7 +1084,7 @@ final class FreeformTask {
         if (!eligible(task, launcher) || !controlsAllowed(launcher, tasks)) {
             return false;
         }
-        String candidate = ((ComponentName) platform.topActivity.get(task)).getPackageName();
+        String candidate = ((ComponentName) platform.topActivity().get(task)).getPackageName();
         if (docked.size() + (managed == null ? 0 : 1) >= MAX_MANAGED_APPS
                 || (managed != null && managed.request.packageName.equals(candidate))) {
             return false;
@@ -1093,7 +1100,7 @@ final class FreeformTask {
     private boolean canExchange(List<?> tasks) throws ReflectiveOperationException {
         boolean foundExpanded = false;
         for (Object task : tasks) {
-            if (platform.displayId.getInt(task) == DEFAULT_DISPLAY && platform.isRunning.getBoolean(task)
+            if (platform.displayId().getInt(task) == DEFAULT_DISPLAY && platform.isRunning().getBoolean(task)
                     && platform.mode(task) == FREEFORM) {
                 if (managed == null || !sameTask(task, managed.request)) {
                     return false;
@@ -1105,7 +1112,7 @@ final class FreeformTask {
     }
 
     private boolean sameTask(Object task, Request request) throws ReflectiveOperationException {
-        Object token = task == null ? null : platform.token.get(task);
+        Object token = task == null ? null : platform.token().get(task);
         return token != null && request.token.equals(platform.binder(token));
     }
 
@@ -1115,7 +1122,7 @@ final class FreeformTask {
             if (managed != null && sameTask(task, managed.request)) {
                 continue;
             }
-            ComponentName top = (ComponentName) platform.topActivity.get(task);
+            ComponentName top = (ComponentName) platform.topActivity().get(task);
             return sameTask(task, request)
                     || top != null && request.launcher.getPackageName().equals(top.getPackageName());
         }
@@ -1180,73 +1187,4 @@ final class FreeformTask {
         return cause.getClass().getSimpleName() + ": " + cause.getMessage();
     }
 
-    private record Platform(Method getService, Method getTasks, Method isInLockTaskMode, Method setFocusedTask,
-            Field taskId, Field token, Field displayId, Field userId, Field topActivity,
-            Field isRunning, Field isResizeable, Field supportsMultiWindow, Field isFocused, Field isVisible,
-            Field configuration, Field windowConfiguration, Method getWindowingMode, Method getActivityType,
-            Method getBounds, Method isAlwaysOnTop,
-            Method asBinder, Constructor<?> newTransaction, Constructor<?> newOrganizer,
-            Method setWindowingMode, Method setBounds, Method setAlwaysOnTop, Method reorder,
-            Method startTransition, Method applyTransaction) {
-
-        static Platform resolve(ClassLoader loader) throws ReflectiveOperationException {
-            Class<?> taskManager = Class.forName("android.app.ActivityTaskManager", false, loader);
-            Class<?> service = Class.forName("android.app.IActivityTaskManager", false, loader);
-            Class<?> task = Class.forName("android.app.TaskInfo", false, loader);
-            Class<?> config = Class.forName("android.app.WindowConfiguration", false, loader);
-            Class<?> token = Class.forName("android.window.WindowContainerToken", false, loader);
-            Class<?> transaction = Class.forName("android.window.WindowContainerTransaction", false, loader);
-            Class<?> organizer = Class.forName("android.window.WindowOrganizer", false, loader);
-            return new Platform(taskManager.getMethod("getService"),
-                    service.getMethod("getTasks", int.class, boolean.class, boolean.class, int.class),
-                    service.getMethod("isInLockTaskMode"), service.getMethod("setFocusedTask", int.class),
-                    task.getField("taskId"), task.getField("token"),
-                    task.getField("displayId"), task.getField("userId"), task.getField("topActivity"),
-                    task.getField("isRunning"), task.getField("isResizeable"), task.getField("supportsMultiWindow"),
-                    task.getField("isFocused"), task.getField("isVisible"),
-                    task.getField("configuration"), Configuration.class.getField("windowConfiguration"),
-                    task.getMethod("getWindowingMode"), task.getMethod("getActivityType"), config.getMethod("getBounds"),
-                    config.getMethod("isAlwaysOnTop"),
-                    token.getMethod("asBinder"), transaction.getConstructor(), organizer.getConstructor(),
-                    transaction.getMethod("setWindowingMode", token, int.class),
-                    transaction.getMethod("setBounds", token, Rect.class),
-                    transaction.getMethod("setAlwaysOnTop", token, boolean.class),
-                    transaction.getMethod("reorder", token, boolean.class),
-                    organizer.getMethod("startNewTransition", int.class, transaction),
-                    organizer.getMethod("applyTransaction", transaction));
-        }
-
-        Object service() throws ReflectiveOperationException {
-            return getService.invoke(null);
-        }
-
-        List<?> tasks() throws ReflectiveOperationException {
-            return (List<?>) getTasks.invoke(service(), MAX_TASKS, false, false, DEFAULT_DISPLAY);
-        }
-
-        Object find(List<?> tasks, int id) throws IllegalAccessException {
-            for (Object task : tasks) {
-                if (taskId.getInt(task) == id) {
-                    return task;
-                }
-            }
-            return null;
-        }
-
-        int mode(Object task) throws ReflectiveOperationException {
-            return (Integer) getWindowingMode.invoke(task);
-        }
-
-        Rect bounds(Object task) throws ReflectiveOperationException {
-            return new Rect((Rect) getBounds.invoke(windowConfiguration.get(configuration.get(task))));
-        }
-
-        boolean alwaysOnTop(Object task) throws ReflectiveOperationException {
-            return (Boolean) isAlwaysOnTop.invoke(windowConfiguration.get(configuration.get(task)));
-        }
-
-        IBinder binder(Object token) throws ReflectiveOperationException {
-            return (IBinder) asBinder.invoke(token);
-        }
-    }
 }
