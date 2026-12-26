@@ -82,6 +82,8 @@ final class FreeformControls {
         layout.setFitInsetsTypes(0);
         layout.setTitle(WINDOW_TITLE);
         layout.windowAnimations = 0;
+        // A left-corner resize changes x and width together. WM must defer both to the new buffer.
+        layout.setCanPlayMoveAnimation(false);
         items.add(new Control(context, Part.MAXIMIZE, "恢复全屏", maximize, null));
         items.add(new Control(context, Part.MINIMIZE, "收起浮窗", minimize, null));
         items.add(new Control(context, Part.MOVE, "移动浮窗", focus, move));

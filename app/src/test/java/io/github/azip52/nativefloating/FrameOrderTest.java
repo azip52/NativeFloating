@@ -7,6 +7,7 @@ public class FrameOrderTest {
     @Test public void lateDrawCannotUndoNewerGeometry() {
         FrameOrder order = new FrameOrder();
         long old = order.request();
+        order.invalidate();
         long next = order.request();
         assertTrue(order.complete(next));
         assertFalse(order.complete(old));
@@ -14,11 +15,12 @@ public class FrameOrderTest {
         assertFalse(order.pending());
     }
 
-    @Test public void consecutiveBuffersParticipateInOrder() {
+    @Test public void moreInputMustWaitForThePendingBuffer() {
         FrameOrder order = new FrameOrder();
         long one = order.request();
-        long two = order.request();
+        assertThrows(IllegalStateException.class, order::request);
         assertTrue(order.complete(one));
+        long two = order.request();
         assertTrue(order.pending());
         assertTrue(order.complete(two));
         assertFalse(order.pending());

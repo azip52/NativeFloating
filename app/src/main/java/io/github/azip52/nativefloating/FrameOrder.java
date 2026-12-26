@@ -1,11 +1,14 @@
 package io.github.azip52.nativefloating;
 
-/** WM can finish more than one redraw in one transaction. An older draw may never undo a newer pose. */
+/** One outstanding WM redraw. A superseded sync sequence can lose the buffer it was waiting for. */
 final class FrameOrder {
     private long issued;
     private long applied;
 
-    long request() { return ++issued; }
+    long request() {
+        if (pending()) throw new IllegalStateException("Draw still pending");
+        return ++issued;
+    }
     boolean pending() { return issued > applied; }
     void invalidate() { applied = ++issued; }
 

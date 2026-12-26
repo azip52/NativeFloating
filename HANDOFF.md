@@ -1,6 +1,6 @@
 # NativeFloating 开发交接
 
-开发统一在 `main`，当前版本为 **1.1-dev.5 / 30**。对照基线为 [1.0-dev.4 / 25](https://github.com/azip52/NativeFloating/tree/1.0-dev.4)，对应 [Actions #33](https://github.com/azip52/NativeFloating/actions/runs/51772467620)。基线运动阴影已通过验收。528 个录屏帧中有 294 个运动帧，未见独立投影脱离。
+开发统一在 `main`，当前版本为 **1.1-dev.6 / 31**。对照基线为 [1.0-dev.4 / 25](https://github.com/azip52/NativeFloating/tree/1.0-dev.4)，对应 [Actions #33](https://github.com/azip52/NativeFloating/actions/runs/51772467620)。基线运动阴影已通过验收。528 个录屏帧中有 294 个运动帧，未见独立投影脱离。
 
 ## 接手后的第一项测试
 
@@ -13,6 +13,7 @@
 - `1.1-dev.3` 将控件合成一个窗口，首轮布局禁用输入。任务首显、缩放和 Home 收缩通过 `WindowState.applyWithNextDraw` 串接，`FrameOrder` 拒绝过期重绘。检查 `VIEWPORT_DRAW_MERGED`、SurfaceFlinger 图层和最终输入区域。透明缓冲不代表按钮已经可见。
 - `1.1-dev.4` 使用系统公开的单个覆盖窗口遮挡上限。单就触摸区域本身无法避免 Android 拒绝内容区的触摸。还原时对已校验的控件父层与任务一起解除遮挡。比较首个可见缓冲时需要同时检查控件提前和滞后两个方向。
 - `MediaHandoff` 只在首次创建横屏 VLC 播放页时生效。检查 `VIEWPORT_STOP_WATCH_READY` 与 `VIEWPORT_VIDEO_HANDOFF_WAKE`，复核采用与切换相同的 96 ms 周期，最长等待 1.2 秒。首图仍由播放器决定。测试机的 Android 17 为 `ActivityRecord.activityStopped` 增加了 `HandoffActivityData` 参数，`1.1-dev.5` 适配此签名，只观察方法完成，不访问交接内容。
+- 连续缩放还需逐帧检查。左下角缩放会改变窗口横坐标和宽度。从 `1.1-dev.6` 开始关闭控件窗口单独的位移动画，一次只允许一个未完成的重绘。下一帧只提交最新指针位置，防止连续变更布局覆盖尚未返回的同步序号。
 - `TaskChange` 对照两侧任务和截止时间推进变更。恢复时从 `FREEFORM_MODE_CONFIRMED` 到 `VIEWPORT_ATTACHED` 分别对应模式确认与合成请求成功。后者不保证物理屏幕已经显示。系统侧就绪通知可触发 `VIEWPORT_WAKE`，漏报时有 96 ms 核对。稳定态保留 250 ms 检查。
 - `ViewportSession` 区分捕获、启动、呈现、收起和释放。收起保留快照，过期回调不能移动新一代窗口。交换失败时观察 `FREEFORM_ROLLBACK` 和 `FREEFORM_RECONCILED`。出现 `VIEWPORT_RELEASE_UNCONFIRMED` 必须检查实际任务、图层及输入。任务查询和平台反射绑定在 `TaskPlatform`。
 - 复测竖屏信息应用连续收起、还原和关闭，比较首个可见框、最后可见框、六控件齐全和撤除时刻。基线 12 次恢复的控件延迟中位数为 285 ms，12 次收起及 2 次关闭中 11 次有短暂残留。用 SurfaceFlinger 图层和录像判断，不能仅看客户端成功日志。

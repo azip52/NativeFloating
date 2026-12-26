@@ -417,10 +417,9 @@ final class ViewportServer {
                 || (Integer) getMode.invoke(lease.task) != FREEFORM || !validPose(lease.task, lease.logical(), visual)) {
             return ViewportWire.REJECTED;
         }
-        if (playingTransition(lease.task)) {
-            return ViewportWire.BUSY;
-        }
-        if (hasLeash(lease.task)) {
+        // A newer relayout would supersede WM's outstanding sync sequence and drop its buffer.
+        // Keep only the latest pointer sample on the launcher until the current draw is merged.
+        if (lease.frames.pending() || playingTransition(lease.task) || hasLeash(lease.task)) {
             return ViewportWire.BUSY;
         }
         if (!usable(lease)) {
@@ -445,7 +444,6 @@ final class ViewportServer {
         Object window = chrome == null ? null : controlWindow(wm, uid, chrome);
         if (chrome != null && window == null) return ViewportWire.BUSY;
         if (chrome != null && chrome.redraw()) {
-            long sequence = lease.frames.request();
             // Relayout may expose the new buffer a frame before WM finishes drawing it.
             // Keep the validated control container behind the same gate as the incoming task.
             Object controls = !lease.session.presented() && lease.resetAlpha ? getSurface.invoke(window) : null;
@@ -458,9 +456,15 @@ final class ViewportServer {
                     closeTransaction(mask);
                 }
             }
+            long sequence = lease.frames.request();
             Consumer<Object> draw = tx -> finishDraw(lease, generation, sequence, visual, controls, tx);
-            applyWithNextDraw.invoke(window, draw);
-            watchDraw(lease, generation, sequence);
+            try {
+                applyWithNextDraw.invoke(window, draw);
+                watchDraw(lease, generation, sequence);
+            } catch (ReflectiveOperationException | RuntimeException failure) {
+                cancelDraw(lease);
+                throw failure;
+            }
             return ViewportWire.DRAW_PENDING;
         }
         Object tx = transaction.newInstance();
