@@ -54,6 +54,35 @@ public final class OverviewSwipeTest {
     }
 
     @Test
+    public void shortFlickDoesNotFlashTheHintButHoldingAtTheSamePointDoes() {
+        var swipe = new OverviewSwipe(PHONE, 540, 2392);
+        swipe.observe(PHONE, 540, 1904);
+        assertEquals(OverviewSwipe.Phase.PENDING, swipe.phase());
+        assertEquals(OverviewSwipe.Result.BELOW_THRESHOLD, swipe.classify("HOME"));
+        swipe.overviewPaused();
+        assertEquals(OverviewSwipe.Phase.HINT, swipe.phase());
+        swipe.observe(PHONE, 540, 1880);
+        assertEquals(OverviewSwipe.Phase.HINT, swipe.phase());
+        swipe.observe(PHONE, 540, 700);
+        swipe.overviewPaused();
+        assertEquals(OverviewSwipe.Phase.READY, swipe.phase());
+    }
+
+    @Test
+    public void continuousSwipeAndReturnFromGuideNeedNoPause() {
+        var swipe = new OverviewSwipe(PHONE, 540, 2390);
+        swipe.observe(PHONE, 540, 1601);
+        assertEquals(OverviewSwipe.Phase.PENDING, swipe.phase());
+        swipe.observe(PHONE, 540, 1600);
+        assertEquals(OverviewSwipe.Phase.HINT, swipe.phase());
+        swipe.observe(PHONE, 540, 1100);
+        swipe.observe(PHONE, 540, 1904);
+        assertEquals(OverviewSwipe.Phase.HINT, swipe.phase());
+        swipe.observe(PHONE, 540, 2280);
+        assertEquals(OverviewSwipe.Phase.HIDDEN, swipe.phase());
+    }
+
+    @Test
     public void exactThirdIsIndependentOfStartAndResolution() {
         for (int height : new int[]{1600, 2400, 2404, 3200, 3840}) {
             var screen = new OverviewSwipe.Screen(1080, height, 0, OverviewSwipe.Edge.BOTTOM);

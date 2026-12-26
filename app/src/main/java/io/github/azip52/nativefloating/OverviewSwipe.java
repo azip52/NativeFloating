@@ -9,7 +9,7 @@ final class OverviewSwipe {
     }
 
     enum Edge { BOTTOM, LEFT, RIGHT }
-    enum Phase { HIDDEN, HINT, GUIDE, READY, NATIVE }
+    enum Phase { HIDDEN, PENDING, HINT, GUIDE, READY, NATIVE }
 
     record Screen(int width, int height, int rotation, Edge edge) {
         int length() { return edge == Edge.BOTTOM ? height : width; }
@@ -81,8 +81,15 @@ final class OverviewSwipe {
         boolean preview = phase == Phase.GUIDE || phase == Phase.READY;
         if (remaining <= screen.boundary()) phase = Phase.READY;
         else if (progress >= (preview ? .495f : .5f)) phase = Phase.GUIDE;
-        else if (progress >= 1f / 6f) phase = Phase.HINT;
-        else phase = Phase.HIDDEN;
+        else if (progress < 1f / 6f) phase = Phase.HIDDEN;
+        else if (preview || phase == Phase.HINT || remaining <= 2f * screen.boundary()) phase = Phase.HINT;
+        else phase = Phase.PENDING;
+    }
+
+    // A short Home flick never opens a hint window. A stationary finger can enter overview
+    // without another MOVE; Quickstep reports that change on the next overview draw.
+    void overviewPaused() {
+        if (phase == Phase.PENDING) phase = Phase.HINT;
     }
 
     Result classify(String nativeEndTarget) {

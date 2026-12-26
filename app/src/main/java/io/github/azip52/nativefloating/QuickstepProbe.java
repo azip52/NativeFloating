@@ -12,6 +12,7 @@ import android.view.InputDevice;
 import android.view.InputEvent;
 import android.view.MotionEvent;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
 import io.github.libxposed.api.error.HookFailedError;
@@ -205,7 +206,7 @@ final class QuickstepProbe {
         return chain.proceed();
     }
 
-    private static final class Contact {
+    private final class Contact implements ViewTreeObserver.OnPreDrawListener {
         final Object consumer;
         final long downTime;
         final float startX, startY;
@@ -215,6 +216,7 @@ final class QuickstepProbe {
         int previewTask = -1;
         boolean permitted;
         boolean released;
+        ViewTreeObserver observer;
 
         Contact(Object consumer, long downTime, float startX, float startY) {
             this.consumer = consumer;
@@ -222,12 +224,44 @@ final class QuickstepProbe {
             this.startX = startX;
             this.startY = startY;
         }
+
+        void awaitOverview() throws IllegalAccessException {
+            if (observer == null && guideViews != null && guideViews.paused() != null
+                    && guideViews.panel().get(handler) instanceof ViewGroup panel && panel.isAttachedToWindow()) {
+                observer = panel.getViewTreeObserver();
+                observer.addOnPreDrawListener(this);
+            }
+        }
+
+        void stopWaiting() {
+            if (observer != null && observer.isAlive()) observer.removeOnPreDrawListener(this);
+            observer = null;
+        }
+
+        @Override public boolean onPreDraw() {
+            if (observer == null || contact != this || released) {
+                stopWaiting();
+                return true;
+            }
+            try {
+                if (guideViews.paused().getBoolean(handler)) {
+                    swipe.overviewPaused();
+                    updateGuide(this);
+                }
+            } catch (ReflectiveOperationException | RuntimeException failure) {
+                resetContact();
+                log.accept("OVERVIEW_PAUSE_UNAVAILABLE " + failure);
+            }
+            return true;
+        }
     }
 
     private void resetContact() {
         Contact old = contact;
         contact = null;
-        if (old != null && old.guide != null) old.guide.close();
+        if (old == null) return;
+        old.stopWaiting();
+        if (old.guide != null) old.guide.close();
     }
 
     private void sample(Contact current, float x, float y, boolean release) {
@@ -263,8 +297,13 @@ final class QuickstepProbe {
 
     private void updateGuide(Contact current) throws ReflectiveOperationException {
         OverviewSwipe gesture = current.swipe;
+        if (gesture.phase() == OverviewSwipe.Phase.PENDING && !current.released) {
+            current.awaitOverview();
+            return;
+        }
+        current.stopWaiting();
         if (current.released && current.guide != null) current.guide.released();
-        if (gesture.phase() == OverviewSwipe.Phase.HIDDEN) {
+        if (gesture.phase() == OverviewSwipe.Phase.HIDDEN || gesture.phase() == OverviewSwipe.Phase.PENDING) {
             if (current.guide != null) current.guide.close();
             current.guide = null;
             return;

@@ -27,13 +27,20 @@ import io.github.azip52.nativefloating.OverviewSwipe.Screen;
 /** The live app surface sits above Launcher. Keep the shade behind it and only the text in front. */
 final class OverviewGuide extends View implements ViewTreeObserver.OnPreDrawListener,
         View.OnAttachStateChangeListener {
-    record Binding(Field panel, Class<?> card, Method byId, Method running, Method actions, Method clear,
+    record Binding(Field panel, Field paused, Class<?> card, Method byId, Method running, Method actions, Method clear,
             Method getAlpha, Method setAlpha) {
         static Binding resolve(ClassLoader loader, Class<?> handler) throws ReflectiveOperationException {
             Class<?> recents = loader.loadClass("com.android.quickstep.views.RecentsView");
             Field panel = handler.getDeclaredField("mRecentsView");
             panel.setAccessible(true);
-            return new Binding(panel, loader.loadClass("com.android.quickstep.views.TaskView"),
+            Field paused = null;
+            try {
+                paused = handler.getDeclaredField("mHasMotionEverBeenPaused");
+                paused.setAccessible(true);
+            } catch (NoSuchFieldException ignored) {
+                // On a different Launcher build a continuous drag still reveals the hint.
+            }
+            return new Binding(panel, paused, loader.loadClass("com.android.quickstep.views.TaskView"),
                     recents.getMethod("getTaskViewByTaskId", int.class), recents.getMethod("getRunningTaskView"),
                     recents.getMethod("getActionsView"), recents.getMethod("getClearAllButton"),
                     View.class.getMethod("getTransitionAlpha"), View.class.getMethod("setTransitionAlpha", float.class));
