@@ -125,9 +125,21 @@ final class FreeformTask {
 
     private record Change(TaskChange operation, Docked source, Docked target, Runnable after, Managed prepared) {}
 
+    // Read only, once per candidate. Do not prune the dock or acquire a viewport during a swipe.
+    boolean canPreview(Context launcher, int taskId) throws ReflectiveOperationException {
+        if (viewportWire == null || userId != 0 || !available(launcher)) return false;
+        List<?> tasks = platform.tasks();
+        Object task = platform.find(tasks, taskId);
+        return canCreate(launcher, tasks, task);
+    }
+
+    private boolean available(Context launcher) throws ReflectiveOperationException {
+        return inFlight == null && change == null && windowDrag == null && canOrganize(launcher);
+    }
+
     Request prepare(Context launcher, int taskId, IBinder expectedToken) {
         try {
-            if (inFlight != null || change != null || windowDrag != null || !canOrganize(launcher)) {
+            if (!available(launcher)) {
                 return null;
             }
             List<?> tasks = platform.tasks();
@@ -1089,7 +1101,8 @@ final class FreeformTask {
     }
 
     private boolean canCreate(Context launcher, List<?> tasks, Object task) throws ReflectiveOperationException {
-        if (!eligible(task, launcher) || !controlsAllowed(launcher, tasks)) {
+        if (!eligible(task, launcher) || isSystemPrompt((ComponentName) platform.topActivity().get(task))
+                || !controlsAllowed(launcher, tasks)) {
             return false;
         }
         String candidate = ((ComponentName) platform.topActivity().get(task)).getPackageName();

@@ -2,17 +2,41 @@ package io.github.azip52.nativefloating;
 
 import java.util.Locale;
 
-/** Classifies one continuous native gesture from its normalized navigation-axis samples. */
+/** One touch stream. All distances are in the current logical display's coordinates. */
 final class OverviewSwipe {
     enum Result {
         NATIVE_TARGET, BELOW_THRESHOLD, CANDIDATE
     }
 
-    // Starting at the bottom, two thirds of the navigation axis lands near the upper third.
-    private static final float THRESHOLD = 2f / 3f;
+    enum Edge { BOTTOM, LEFT, RIGHT }
+    enum Phase { HIDDEN, HINT, GUIDE, READY, NATIVE }
 
+    record Screen(int width, int height, int rotation, Edge edge) {
+        int length() { return edge == Edge.BOTTOM ? height : width; }
+        float boundary() { return length() / 3f; }
+        float remaining(float x, float y) {
+            return switch (edge) {
+                case BOTTOM -> y;
+                case LEFT -> width - x;
+                case RIGHT -> x;
+            };
+        }
+        float across(float x, float y) { return edge == Edge.BOTTOM ? x : y; }
+    }
+
+    private final Screen screen;
+    private final float startAcross;
+    private Phase phase = Phase.HIDDEN;
     private float progress;
     private boolean thresholdFeedbackRequested;
+
+    OverviewSwipe(Screen screen, float startX, float startY) {
+        this.screen = screen;
+        startAcross = screen.across(startX, startY);
+    }
+
+    Phase phase() { return phase; }
+    Screen screen() { return screen; }
 
     static int creationTaskId(int[] runningTasks, int expandedTaskId) {
         int candidate = -1;
@@ -37,31 +61,43 @@ final class OverviewSwipe {
                 && runningTasks != null && runningTasks.length == 1 && runningTasks[0] == expandedTaskId;
     }
 
-    void observe(float upwardDisplacement, int axisLength) {
-        if (!Float.isFinite(upwardDisplacement) || axisLength <= 0) {
-            progress = 0f;
+    void observe(Screen current, float x, float y) {
+        if (phase == Phase.NATIVE) return;
+        if (!screen.equals(current) || screen.width <= 0 || screen.height <= 0
+                || !Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(startAcross)) {
+            phase = Phase.NATIVE;
             return;
         }
-        progress = upwardDisplacement / axisLength;
+        // A deliberate cross-axis swipe belongs to Quickstep for the rest of this stream.
+        float across = Math.abs(screen.across(x, y) - startAcross);
+        int span = screen.edge == Edge.BOTTOM ? screen.width : screen.height;
+        if (across >= Math.min(span / 5f, screen.length() / 4f)) {
+            phase = Phase.NATIVE;
+            return;
+        }
+        float remaining = screen.remaining(x, y);
+        progress = 1f - remaining / screen.length();
+        // Only the preview has a small return tolerance. The visible activation edge is exact.
+        boolean preview = phase == Phase.GUIDE || phase == Phase.READY;
+        if (remaining <= screen.boundary()) phase = Phase.READY;
+        else if (progress >= (preview ? .495f : .5f)) phase = Phase.GUIDE;
+        else if (progress >= 1f / 6f) phase = Phase.HINT;
+        else phase = Phase.HIDDEN;
     }
 
     Result classify(String nativeEndTarget) {
-        if (!"HOME".equals(nativeEndTarget) && !"RECENTS".equals(nativeEndTarget)) {
+        if (phase == Phase.NATIVE || (!"HOME".equals(nativeEndTarget) && !"RECENTS".equals(nativeEndTarget))) {
             return Result.NATIVE_TARGET;
         }
-        return distanceResult();
+        return phase == Phase.READY ? Result.CANDIDATE : Result.BELOW_THRESHOLD;
     }
 
     boolean needsThresholdFeedback() {
-        return !thresholdFeedbackRequested && distanceResult() == Result.CANDIDATE;
+        return !thresholdFeedbackRequested && phase == Phase.READY;
     }
 
     void requestThresholdFeedback() {
         thresholdFeedbackRequested = true;
-    }
-
-    private Result distanceResult() {
-        return progress >= THRESHOLD ? Result.CANDIDATE : Result.BELOW_THRESHOLD;
     }
 
     String diagnosticProgress() {
