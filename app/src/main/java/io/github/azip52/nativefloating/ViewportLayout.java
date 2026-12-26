@@ -373,8 +373,9 @@ final class ViewportLayout {
 
     void watchStopped(XposedModule module, List<XposedInterface.HookHandle> hooks) {
         try {
+            // Android 17 adds HandoffActivityData. Only observe completion, never read the payload.
             Method stopped = ViewportServer.method(activity, "activityStopped", android.os.Bundle.class,
-                    android.os.PersistableBundle.class, CharSequence.class);
+                    android.os.PersistableBundle.class, type("android.app.HandoffActivityData"), CharSequence.class);
             hooks.add(module.hook(stopped).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
                         Object result = chain.proceed();

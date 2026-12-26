@@ -10,8 +10,8 @@ android {
         applicationId = "io.github.azip52.nativefloating"
         minSdk = 36
         targetSdk = 36
-        versionCode = 29
-        versionName = "1.1-dev.4"
+        versionCode = 30
+        versionName = "1.1-dev.5"
     }
 
     compileOptions {
