@@ -11,6 +11,7 @@ import android.os.IBinder;
 import android.os.IInterface;
 import android.os.Looper;
 import android.os.Parcel;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.WindowManager;
 
@@ -64,6 +65,7 @@ final class ViewportServer {
     private final Method hasSurfaceLeash;
     private final Method changes;
     private final Method changeContainer;
+    private final TransitionAccess transitionAccess;
     private final Method tokenBinder;
     private final Method windowUid;
     private final Method windowVisible;
@@ -96,6 +98,8 @@ final class ViewportServer {
         final Rect visual = new Rect();
         boolean repairRequested;
         final ViewportSession session = new ViewportSession();
+        final TransitionGate gate = new TransitionGate();
+        boolean resetAlpha;
         boolean hasTaskShadow;
         boolean shadowClearQueued;
         boolean releaseScheduled;
@@ -174,6 +178,7 @@ final class ViewportServer {
         inPlayingTransition = method(transitions, "inPlayingTransition", container);
         inTransition = method(transitions, "inTransition", container);
         clientLayout = new ViewportLayout(this, loader);
+        transitionAccess = TransitionAccess.resolve(loader, tx, surface);
     }
 
     static void install(XposedModule module, ClassLoader loader) {
@@ -193,7 +198,7 @@ final class ViewportServer {
             hooks.add(module.hook(finish).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
                         Object result = chain.proceed();
-                        server.onTransitionFinish(chain.getArg(0), chain.getArg(1));
+                        server.buildTransitionEnd(chain.getThisObject(), chain.getArg(0), chain.getArg(1));
                         return result;
                     }));
             hooks.add(module.hook(prepareSurfaces).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
@@ -264,6 +269,7 @@ final class ViewportServer {
                     case ViewportWire.START -> result(start(token, owner, generation, visual));
                     case ViewportWire.PRESENT -> present(token, owner, generation, visual, liveWm, uid, chrome);
                     case ViewportWire.PROBE -> probe(token, owner);
+                    case ViewportWire.PREPARE_EXIT -> prepareExit(token, owner, generation);
                     case ViewportWire.PARK -> park(token, owner, generation);
                     case ViewportWire.ENTRY_READY -> entryReady(token, owner);
                     case ViewportWire.STOP -> stop(lock, token, owner, generation);
@@ -345,8 +351,17 @@ final class ViewportServer {
         }
         lease.repairRequested = false;
         lease.wokeClient = false;
+        lease.gate.arm(TransitionGate.TO_FRONT, SystemClock.uptimeMillis());
         lease.visual.set(visual);
         return true;
+    }
+
+    private int prepareExit(IBinder token, IBinder owner, long generation) throws ReflectiveOperationException {
+        Lease lease = leases.get(token);
+        if (lease == null || !lease.owner.equals(owner) || !lease.session.accepts(generation)
+                || !ownsFreeformTask(lease)) return ViewportWire.REJECTED;
+        lease.gate.arm(TransitionGate.TO_BACK, SystemClock.uptimeMillis());
+        return ViewportWire.APPLIED;
     }
 
     private int entryReady(IBinder token, IBinder owner) throws ReflectiveOperationException {
@@ -402,7 +417,10 @@ final class ViewportServer {
                 }
             }
             setPresentation(tx, taskSurface, lease, visual);
+            // A cancelled transition may never submit its finish transaction.
+            if (lease.resetAlpha) transitionAccess.alpha.invoke(tx, taskSurface, 1f);
             apply.invoke(tx);
+            lease.resetAlpha = false;
             lease.visual.set(visual);
             lease.session.presented(generation);
             lease.repairRequested = false;
@@ -486,7 +504,50 @@ final class ViewportServer {
         }
     }
 
-    private void onTransitionFinish(Object tx, Object info) {
+    /** Optional bindings: a changed Shell contract must not disable steady-state composition. */
+    private record TransitionAccess(Field start, Method mode, Method alpha) {
+        static TransitionAccess resolve(ClassLoader loader, Class<?> tx, Class<?> surface) {
+            try {
+                return new TransitionAccess(field(type(loader, "com.android.server.wm.Transition"), "mStartTransaction"),
+                        method(type(loader, "android.window.TransitionInfo$Change"), "getMode"),
+                        method(tx, "setAlpha", surface, float.class));
+            } catch (ReflectiveOperationException | RuntimeException unavailable) {
+                Log.w(TAG, "VIEWPORT_GATE_UNAVAILABLE", unavailable);
+                return null;
+            }
+        }
+    }
+
+    private void protectTransition(Object transition, Object finish, List<?> participants) {
+        if (transitionAccess == null) return;
+        try {
+            Object start = transitionAccess.start.get(transition);
+            if (start == null || start == finish) return;
+            for (Object participant : participants) {
+                Object token = changeContainer.invoke(participant);
+                if (token == null) continue;
+                IBinder key = (IBinder) tokenBinder.invoke(token);
+                Lease lease = leases.get(key);
+                if (lease == null || fromBinder.invoke(null, key) != lease.task) continue;
+                int mode = (Integer) transitionAccess.mode.invoke(participant);
+                if (!lease.gate.take(mode, SystemClock.uptimeMillis())) continue;
+                if (mode == TransitionGate.TO_FRONT && !canPresent(lease)) continue;
+                if (mode == TransitionGate.TO_BACK && (Integer) getMode.invoke(lease.task) != FULLSCREEN) continue;
+                Object surface = getSurface.invoke(lease.task);
+                if (!validSurface(surface)) continue;
+                // Shell may reset matrix, crop and parent at START. Hide only this task while
+                // those intermediate transforms apply. Pair the restore before arming the mask.
+                transitionAccess.alpha.invoke(finish, surface, 1f);
+                lease.resetAlpha = true;
+                transitionAccess.alpha.invoke(start, surface, 0f);
+                Log.i(TAG, "VIEWPORT_GATE mode=" + mode + " generation=" + lease.session.generation());
+            }
+        } catch (ReflectiveOperationException | RuntimeException failure) {
+            Log.w(TAG, "VIEWPORT_GATE_FAILED", failure);
+        }
+    }
+
+    private void buildTransitionEnd(Object transition, Object tx, Object info) {
         if (leases.isEmpty()) {
             return;
         }
@@ -494,6 +555,7 @@ final class ViewportServer {
         // Write our geometry after that reset, alongside the native reparent and cleanup.
         try {
             List<?> participants = (List<?>) changes.invoke(info);
+            protectTransition(transition, tx, participants);
             for (Lease lease : leases.values()) {
                 if (!canPresent(lease) || !ownsTransitionParticipant(lease.task, participants)) {
                     continue;
@@ -733,7 +795,7 @@ final class ViewportServer {
                 || taskUser.getInt(task) != 0 || (Integer) getDisplayId.invoke(getDisplayContent.invoke(task)) != 0) {
             return true;
         }
-        if (!lease.session.restoreOnRelease() && !lease.hasTaskShadow) return true;
+        if (!lease.session.restoreOnRelease() && !lease.hasTaskShadow && !lease.resetAlpha) return true;
         int mode = (Integer) getMode.invoke(task);
         if (mode != FREEFORM && mode != FULLSCREEN) return true;
         if (mode == FREEFORM && !lease.session.restoreOnRelease()) return true;
@@ -746,12 +808,13 @@ final class ViewportServer {
             setTaskMode.invoke(task, FULLSCREEN);
             if ((Integer) getMode.invoke(task) != FULLSCREEN || nativeOwnsSurface(task)) return false;
         }
-        if (!lease.resetSurface && !lease.hasTaskShadow) return true;
+        if (!lease.resetSurface && !lease.hasTaskShadow && !lease.resetAlpha) return true;
         Object surface = getSurface.invoke(task);
         if (!validSurface(surface)) return true;
         Object tx = transaction.newInstance();
         try {
             if (lease.hasTaskShadow) clearTaskShadow(lease, tx);
+            if (lease.resetAlpha) transitionAccess.alpha.invoke(tx, surface, 1f);
             if (lease.resetSurface) {
                 position.invoke(tx, surface, 0f, 0f);
                 scale.invoke(tx, surface, 1f, 1f);

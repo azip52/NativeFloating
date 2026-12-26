@@ -828,7 +828,13 @@ final class FreeformTask {
             if (target != null) setFreeform(transaction, task, target.request, bounds, operation.id);
             // Retire the old input windows before Shell can move the task away from them.
             // Keep managed until reconciliation, so a refused WCT can reattach its controls.
-            if (source != null && managed != null) managed.controls.hide();
+            if (source != null && managed != null) {
+                if (action != Action.MAXIMIZE) {
+                    viewportWire.send(ViewportWire.PREPARE_EXIT, source.request.token, null,
+                            source.request.viewport.client);
+                }
+                managed.controls.hide();
+            }
             submit(transaction);
             log.accept("FREEFORM_" + action + "_REQUEST task=" + taskId + " op=" + operation.id);
         } catch (ReflectiveOperationException | RuntimeException failure) {

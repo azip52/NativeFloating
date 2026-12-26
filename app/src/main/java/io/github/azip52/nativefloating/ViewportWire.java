@@ -18,6 +18,7 @@ final class ViewportWire {
     static final int ENTRY_READY = 5;
     static final int PARK = 6;
     static final int PROBE = 7;
+    static final int PREPARE_EXIT = 8;
     private static final int READY = IBinder.FIRST_CALL_TRANSACTION;
     static final int UNKNOWN = -1;
     static final int GONE = 3;

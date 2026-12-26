@@ -1,8 +1,10 @@
 # NativeFloating 开发交接
 
-开发统一在 `main`，当前版本为 **1.1-dev.1 / 26**。对照基线为 [1.0-dev.4 / 25](https://github.com/azip52/NativeFloating/tree/1.0-dev.4)，对应 [Actions #33](https://github.com/azip52/NativeFloating/actions/runs/51772467620)。基线运动阴影已通过验收。528 个录屏帧中有 294 个运动帧，未见独立投影脱离。
+开发统一在 `main`，当前版本为 **1.1-dev.2 / 27**。对照基线为 [1.0-dev.4 / 25](https://github.com/azip52/NativeFloating/tree/1.0-dev.4)，对应 [Actions #33](https://github.com/azip52/NativeFloating/actions/runs/51772467620)。基线运动阴影已通过验收。528 个录屏帧中有 294 个运动帧，未见独立投影脱离。
 
 ## 接手后的第一项测试
+
+`1.1-dev.1` 已验证按代次恢复、三应用交换和四次角标缩放。设置应用的原生尺寸漂移在 771 ms 后恢复。信息应用连续 9 次还原的六控件延迟中位数为 57 ms，10 次退出均无控件拖尾，仍有两次首帧全屏和一次收起前偏移。`1.1-dev.2` 在配对的起止事务内只对本次任务的 TO_FRONT 与 TO_BACK 处理可见性。核对 `VIEWPORT_GATE` 日志及首尾的实际图层位置，并覆盖最大化、交换和从桌面重新打开已收起应用。
 
 先验证受管任务的创建、收起、恢复、交换、最大化和关闭。核对 `VIEWPORT_SERVER_READY`、`QUICKSTEP_READY`，并检查每次操作的 `op`、`generation` 和最终任务模式。桌面和系统框架要加载同一个版本的 v4 协议。
 
