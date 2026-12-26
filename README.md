@@ -2,7 +2,7 @@
 
 > **由 GPT-6.3-Astra 开发**
 >
-> **[前往 GitHub Actions 下载 APK](https://github.com/azip52/NativeFloating/actions/workflows/android.yml)** · 仅通过 Actions 构建产物分发，不提供 GitHub Releases。
+> **[前往 GitHub Actions 下载 1.3](https://github.com/azip52/NativeFloating/actions/runs/51901774535)** · 仅通过 Actions 构建产物分发，不提供 GitHub Releases。
 
 从屏幕底部连续上滑，就能把正在使用的应用变成浮窗。你可以一边看视频一边回消息，也可以把计算器收在屏幕边缘，需要时点一下继续用。
 
@@ -14,12 +14,12 @@
 
 ## 下载与启用
 
-1. 登录 GitHub，打开 [Android 构建列表](https://github.com/azip52/NativeFloating/actions/workflows/android.yml?query=branch%3Amain)，选择带绿色对勾的成功构建。
+1. 登录 GitHub，打开 [NativeFloating 1.3 的构建页面](https://github.com/azip52/NativeFloating/actions/runs/51901774535)。
 2. 在运行详情页下方找到 **Artifacts（构建产物）**，点击 **NativeFloating-debug**。解压下载的 ZIP，将其中的 `app-debug.apk` 安装到手机。
 3. 打开 Xposed 管理器，启用 **NativeFloating**，勾选 **系统框架（System Framework）** 和 **Pixel 启动器（Pixel Launcher）** 两个作用域，应用更改。
 4. 重启手机，打开计算器等支持多窗口的应用，尝试下方手势。
 
-如果看不到下载入口，先确认已登录 GitHub 并打开了单次构建的详情页。产物过期时，请选择较新的成功构建。
+如果看不到下载入口，先确认已登录 GitHub。产物过期时，请在 [Android 构建列表](https://github.com/azip52/NativeFloating/actions/workflows/android.yml?query=branch%3Amain) 中选择带绿色对勾的较新构建，并留意版本号。
 
 ## 上滑开启浮窗
 
