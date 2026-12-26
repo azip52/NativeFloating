@@ -135,6 +135,7 @@ final class FreeformTask {
         final Rect pending;
         final Drag kind;
         final int portraitWidth;
+        long expiresAt; // Bound retries while Shell owns the surface during a drag.
         boolean released;
 
         WindowDrag(Request request, Rect origin, Rect safe, Drag kind, int portraitWidth) {
