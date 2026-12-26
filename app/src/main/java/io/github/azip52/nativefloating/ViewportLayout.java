@@ -321,6 +321,7 @@ final class ViewportLayout {
         Field replyConfig = ViewportServer.field(replyType, "mergedConfiguration");
         Field replyInsets = ViewportServer.field(replyType, "insetsState");
         Field addedReply = ViewportServer.field(addType, "relayoutResult");
+        int matched = 0;
         for (Method method : wm.getDeclaredMethods()) {
             Class<?>[] parameters = method.getParameterTypes();
             if (parameters.length < 2 || parameters[1] != clientWindow) {
@@ -339,6 +340,7 @@ final class ViewportLayout {
             if (!add && replyIndex < 0) {
                 continue;
             }
+            matched++;
             int out = replyIndex;
             hooks.add(module.hook(method).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
@@ -365,6 +367,23 @@ final class ViewportLayout {
                         }
                         return result;
                     }));
+        }
+        if (matched == 0) throw new NoSuchMethodException("Missing window replies");
+    }
+
+    void watchStopped(XposedModule module, List<XposedInterface.HookHandle> hooks) {
+        try {
+            Method stopped = ViewportServer.method(activity, "activityStopped", android.os.Bundle.class,
+                    android.os.PersistableBundle.class, CharSequence.class);
+            hooks.add(module.hook(stopped).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        if (server.hasActiveLayouts()) server.onActivityStopped(activityTask.invoke(chain.getThisObject()));
+                        return result;
+                    }));
+            Log.i(TAG, "VIEWPORT_STOP_WATCH_READY");
+        } catch (ReflectiveOperationException | RuntimeException | io.github.libxposed.api.error.HookFailedError e) {
+            Log.w(TAG, "VIEWPORT_STOP_WATCH_UNAVAILABLE", e);
         }
     }
 

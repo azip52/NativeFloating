@@ -6,9 +6,9 @@ NativeFloating 是一个面向类原生 Android 的浮窗模块。用户从前�
 
 ## 当前开发状态
 
-后续开发统一在 `main` 进行。当前开发版为 **1.1-dev.2（版本码 27）**。本版把任务模式确认和视口提交分开跟踪，引入按次激活的视口会话、交换回滚和释放重试。固定视口不可用时保留原生手势，避免退到改变应用布局的缩放路径。
+后续开发统一在 `main` 进行。当前开发版为 **1.1-dev.3（版本码 28）**。本版把任务模式确认和视口提交分开跟踪，引入按次激活的视口会话、交换回滚和释放重试。固定视口不可用时保留原生手势，避免退到改变应用布局的缩放路径。
 
-[1.0-dev.4](https://github.com/azip52/NativeFloating/tree/1.0-dev.4) 的运动阴影已通过真机逐帧验证。继续检查转场首尾、控件显隐和视频恢复。[开发交接](HANDOFF.md#接手后的第一项测试)
+[1.0-dev.4](https://github.com/azip52/NativeFloating/tree/1.0-dev.4) 的运动阴影已通过真机逐帧验证。所有控件共享一个有界窗口。任务首显和尺寸变化跟随该窗口重绘，移动时在同一事务中平移两个表面。横屏 VLC 首次进入由系统停止通知和有期限的复核推进。[开发交接](HANDOFF.md#接手后的第一项测试)
 
 ## 唯一触发入口
 
@@ -72,7 +72,7 @@ NativeFloating 是一个面向类原生 Android 的浮窗模块。用户从前�
 
 GitHub Actions 使用 Java 17 运行 `:app:testDebugUnitTest` 和 `:app:assembleDebug`，上传名为 `NativeFloating-debug` 的调试 APK 产物。测试版本沿用同一个 `applicationId`，各次调试签名以构建产物为准。[构建工作流](.github/workflows/android.yml)
 
-每次 GitHub Actions 构建成功后，从对应运行下载 APK，用 ADB 覆盖安装到 Pixel 11 Pro XL。安装成功后核对应用版本，自动重启测试机，并在对话中提示用户解锁。设备重新连上 ADB 后，等到系统启动完成、用户已解锁且锁屏已解除，再检查模块加载日志并继续真机测试。设备拒绝安装时记录原因。
+每次 GitHub Actions 构建成功后，从对应运行下载 APK，用 ADB 覆盖安装到 Pixel 11 Pro XL。安装成功后核对应用版本，自动重启测试机。若重启后仍需要密码，再提示用户解锁。设备重新连上 ADB 后，等到系统启动完成、用户已解锁且锁屏已解除，再检查模块加载日志并继续真机测试。设备拒绝安装时记录原因。
 
 包名为 `io.github.azip52.nativefloating`。在 Xposed 中同时勾选 Pixel Launcher 和系统框架（System Framework），启用并重启后，从支持多窗口的普通全屏应用做一次长上滑，然后依次验证最小化、侧边恢复、点击另一应用图标进行交换，以及关闭后从最近任务返回。可通过 `adb logcat -d -s NativeFloating` 查看 `FREEFORM_ENTERED`、`FREEFORM_MINIMIZED`、`FREEFORM_RESTORED`、`FREEFORM_CLOSED` 和 `FREEFORM_MAXIMIZED` 的任务 ID。普通回桌面和普通进入最近任务保持系统行为。
 

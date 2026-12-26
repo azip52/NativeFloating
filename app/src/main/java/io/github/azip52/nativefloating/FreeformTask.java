@@ -18,6 +18,7 @@ import android.view.Choreographer;
 import android.view.WindowManager;
 import android.view.WindowMetrics;
 
+import io.github.azip52.nativefloating.WindowDrag.Drag;
 import io.github.azip52.nativefloating.TaskChange.Action;
 import io.github.azip52.nativefloating.TaskChange.State;
 import io.github.azip52.nativefloating.TaskChange.Step;
@@ -40,8 +41,6 @@ final class FreeformTask {
     private static final long NAVIGATION_RETRY_MS = 32;
     private static final long CHANGE_WATCHDOG_MS = 96;
     private static final long NAVIGATION_TIMEOUT_MS = 1_000;
-    private static final long VIDEO_HANDOFF_TIMEOUT_MS = 1_200;
-    private static final long VIDEO_HANDOFF_POLL_MS = 50;
     private static final long CHANGE_TIMEOUT_MS = 2_000;
     private static final String FEATURE_FREEFORM = "android.software.freeform_window_management";
     private static final String MANAGE_TASKS = "android.permission.MANAGE_ACTIVITY_TASKS";
@@ -91,8 +90,8 @@ final class FreeformTask {
             this.client = client;
         }
         boolean active;
-        boolean awaitVideoStop;
-        long videoHandoffBy;
+        boolean drawing;
+        boolean republish;
         long recoverBy;
         boolean recoveryExitAttempted;
         Rect visual;
@@ -100,7 +99,7 @@ final class FreeformTask {
 
     private record Managed(Request request, FreeformControls controls) {}
 
-    private record Entry(Request target, Managed previous) {}
+    private record Entry(Request target, Managed previous, MediaHandoff handoff, Runnable check) {}
 
     int expandedTaskId() {
         return managed == null ? -1 : managed.request.taskId;
@@ -124,47 +123,7 @@ final class FreeformTask {
 
     private record Docked(Request request, Rect windowBounds) {}
 
-    private enum Drag { MOVE, LEFT, RIGHT }
-
-    private record Change(TaskChange operation, Docked source, Docked target, Runnable after) {}
-
-    private static final class WindowDrag {
-        final Request request;
-        final Rect origin;
-        final Rect safe;
-        final Rect pending;
-        final Drag kind;
-        final int portraitWidth;
-        long expiresAt; // Bound retries while Shell owns the surface during a drag.
-        boolean released;
-
-        WindowDrag(Request request, Rect origin, Rect safe, Drag kind, int portraitWidth) {
-            this.request = request;
-            this.origin = origin;
-            this.safe = safe;
-            this.kind = kind;
-            this.portraitWidth = portraitWidth;
-            pending = new Rect(origin);
-        }
-
-        void move(int dx, int dy) {
-            if (kind != Drag.MOVE) {
-                Rect logical = request.originalBounds;
-                boolean leftCorner = kind == Drag.LEFT;
-                int availableWidth = leftCorner ? origin.right - safe.left : safe.right - origin.left;
-                int width = DragPlacement.resizeFromCorner(origin.width(), logical.width(), logical.height(),
-                        leftCorner ? -dx : dx, dy, portraitWidth, availableWidth, safe.bottom - origin.top);
-                int height = Math.round((float) width * logical.height() / logical.width());
-                int left = leftCorner ? origin.right - width : origin.left;
-                pending.set(left, origin.top, left + width, origin.top + height);
-                return;
-            }
-            int left = DragPlacement.clamp(origin.left + dx, safe.left, safe.right - origin.width());
-            int top = DragPlacement.clamp(origin.top + dy, safe.top, safe.bottom - origin.height());
-            pending.set(origin);
-            pending.offsetTo(left, top);
-        }
-    }
+    private record Change(TaskChange operation, Docked source, Docked target, Runnable after, Managed prepared) {}
 
     Request prepare(Context launcher, int taskId, IBinder expectedToken) {
         try {
@@ -200,11 +159,12 @@ final class FreeformTask {
                 log.accept("VIEWPORT_CAPTURE_SKIPPED task=" + taskId);
                 return null;
             }
-            viewport.awaitVideoStop = VLC_VIDEO.equals(top) && captured.width() > captured.height();
             log.accept("VIEWPORT_CAPTURED task=" + taskId + " logical=" + captured.toShortString());
             Request request = new Request(launcher, taskId, binder, packageName, captured,
                     SystemClock.uptimeMillis() + REQUEST_LIFETIME_MS, new FreeformDock.Position(), viewport);
-            inFlight = new Entry(request, managed);
+            MediaHandoff media = VLC_VIDEO.equals(top) && captured.width() > captured.height()
+                    ? new MediaHandoff(request.expiresAt) : null;
+            inFlight = new Entry(request, managed, media, () -> apply(request));
             main.postAtTime(() -> abandon(request), request.expiresAt);
             return request;
         } catch (ReflectiveOperationException | RuntimeException failure) {
@@ -219,6 +179,7 @@ final class FreeformTask {
 
     void abandon(Request request) {
         if (inFlight != null && inFlight.target == request) {
+            main.removeCallbacks(inFlight.check);
             inFlight = null;
             stopViewport(request);
         }
@@ -247,7 +208,8 @@ final class FreeformTask {
                 return;
             }
 
-            if (request.viewport.awaitVideoStop && !awaitVideoHandoff(request, task)) {
+            main.removeCallbacks(inFlight.check);
+            if (inFlight.handoff != null && !awaitVideoHandoff(request, task)) {
                 return;
             }
             Rect bounds = initialBounds(request);
@@ -265,47 +227,58 @@ final class FreeformTask {
     }
 
     private boolean awaitVideoHandoff(Request request, Object task) throws IllegalAccessException {
-        if (!VLC_VIDEO.equals(platform.topActivity().get(task))) {
-            abandon(request);
-            return false;
-        }
+        MediaHandoff media = inFlight.handoff;
+        boolean same = VLC_VIDEO.equals(platform.topActivity().get(task));
+        if (!media.waiting()) log.accept("VIEWPORT_VIDEO_HANDOFF_WAIT task=" + request.taskId);
+        int status = same ? viewportWire.send(ViewportWire.ENTRY_READY, request.token, null, request.viewport.client)
+                : ViewportWire.REJECTED;
         long now = SystemClock.uptimeMillis();
-        Viewport viewport = request.viewport;
-        if (viewport.videoHandoffBy == 0) {
-            viewport.videoHandoffBy = Math.min(now + VIDEO_HANDOFF_TIMEOUT_MS,
-                    request.expiresAt - CONTROL_REFRESH_MS - VIDEO_HANDOFF_POLL_MS);
-            log.accept("VIEWPORT_VIDEO_HANDOFF_WAIT task=" + request.taskId);
-        }
-        int result = viewportWire.send(ViewportWire.ENTRY_READY, request.token, null, request.viewport.client);
-        if (result == ViewportWire.APPLIED && now < viewport.videoHandoffBy) {
-            log.accept("VIEWPORT_VIDEO_HANDOFF_STOPPED task=" + request.taskId);
-            return true;
-        }
-        if (result == ViewportWire.BUSY && now + VIDEO_HANDOFF_POLL_MS < viewport.videoHandoffBy) {
-            main.postDelayed(() -> apply(request), VIDEO_HANDOFF_POLL_MS);
-        } else {
-            log.accept("VIEWPORT_VIDEO_HANDOFF_SKIPPED task=" + request.taskId + " status=" + result);
-            abandon(request);
+        switch (media.observe(now, same, status == ViewportWire.APPLIED,
+                status == ViewportWire.BUSY || status == ViewportWire.UNKNOWN)) {
+            case ENTER -> {
+                log.accept("VIEWPORT_VIDEO_HANDOFF_STOPPED task=" + request.taskId);
+                return true;
+            }
+            case WAIT -> main.postAtTime(inFlight.check, Math.min(media.deadline(), now + CHANGE_WATCHDOG_MS));
+            case CANCEL -> {
+                log.accept("VIEWPORT_VIDEO_HANDOFF_SKIPPED task=" + request.taskId + " status=" + status);
+                abandon(request);
+            }
         }
         return false;
     }
 
-    private void attachControls(Request request, Object task) {
-        releaseControls();
-        try {
-            managed = new Managed(request, new FreeformControls(request.launcher,
-                    () -> focusWindow(request),
-                    () -> leaveWindow(request, Action.MAXIMIZE),
-                    () -> leaveWindow(request, Action.MINIMIZE),
-                    () -> leaveWindow(request, Action.CLOSE),
-                    dragCallbacks(request, Drag.MOVE),
-                    dragCallbacks(request, Drag.LEFT), dragCallbacks(request, Drag.RIGHT)));
-        } catch (RuntimeException failure) {
-            stopViewport(request);
-            releaseControls();
-            clearAlwaysOnTop(task, request);
-            log.accept("FREEFORM_CONTROLS_FAILED task=" + request.taskId + " " + describe(failure));
+    private Managed controlsFor(Request request) {
+        return new Managed(request, new FreeformControls(request.launcher,
+                () -> focusWindow(request),
+                () -> leaveWindow(request, Action.MAXIMIZE),
+                () -> leaveWindow(request, Action.MINIMIZE),
+                () -> leaveWindow(request, Action.CLOSE),
+                dragCallbacks(request, Drag.MOVE),
+                dragCallbacks(request, Drag.LEFT), dragCallbacks(request, Drag.RIGHT)));
+    }
+
+    // Translation needs just a transaction. Any change to the control buffer joins its WM redraw.
+    private int present(Managed window, Rect bounds) {
+        Request request = window.request;
+        Viewport view = request.viewport;
+        FreeformControls controls = window.controls;
+        ViewportWire.Chrome chrome = controls.pose(bounds);
+        if (chrome == null && controls.isAttached()) return ViewportWire.BUSY;
+        if (view.drawing) {
+            int status = viewportWire.send(ViewportWire.FRAME_READY, request.token, null, view.client);
+            if (status == ViewportWire.BUSY || status == ViewportWire.UNKNOWN) return ViewportWire.BUSY;
+            view.drawing = false;
+            if (status == ViewportWire.APPLIED) return status;
+            controls.retryDraw();
+            return ViewportWire.BUSY;
         }
+        int result = viewportWire.send(ViewportWire.PRESENT, request.token, bounds, view.client, chrome);
+        if (result != ViewportWire.DRAW_PENDING) return result;
+        controls.draw(bounds);
+        if (view.active) return ViewportWire.APPLIED;
+        view.drawing = true;
+        return ViewportWire.BUSY;
     }
 
     Request focusedWindow() {
@@ -391,8 +364,7 @@ final class FreeformTask {
                     logical.width(), logical.height(), safe.width(), safe.height());
             int height = Math.round((float) width * logical.height() / logical.width());
             Rect bounds = new Rect(safe.right - width, safe.top, safe.right, safe.top + height);
-            int result = viewportWire.send(ViewportWire.PRESENT, request.token, bounds, request.viewport.client,
-                    managed.controls.pose(bounds));
+            int result = present(managed, bounds);
             if (result == ViewportWire.APPLIED) {
                 request.viewport.visual.set(bounds);
                 main.post(refreshControls);
@@ -491,8 +463,15 @@ final class FreeformTask {
             return;
         }
         if (!drag.pending.equals(visual)) {
-            int result = viewportWire.send(ViewportWire.PRESENT, request.token, drag.pending, request.viewport.client,
-                    managed.controls.pose(drag.pending));
+            int result;
+            try {
+                result = present(managed, drag.pending);
+            } catch (RuntimeException failure) {
+                cancelMove();
+                main.post(refreshControls);
+                log.accept("FREEFORM_CONTROLS_FAILED task=" + request.taskId + " " + describe(failure));
+                return;
+            }
             if (result == ViewportWire.BUSY) {
                 if (drag.expiresAt == 0) {
                     drag.expiresAt = SystemClock.uptimeMillis() + CHANGE_TIMEOUT_MS;
@@ -509,14 +488,6 @@ final class FreeformTask {
             }
             drag.expiresAt = 0;
             visual.set(drag.pending);
-            try {
-                managed.controls.afterDragFrame(visual);
-            } catch (RuntimeException failure) {
-                cancelMove();
-                main.post(refreshControls);
-                log.accept("FREEFORM_CONTROLS_FAILED task=" + request.taskId + " " + describe(failure));
-                return;
-            }
         }
         if (drag.released) {
             if (!visual.equals(drag.origin)) {
@@ -582,7 +553,8 @@ final class FreeformTask {
             return;
         }
         if (managed != null || !docked.isEmpty() || change != null) {
-            main.postDelayed(refreshControls, CONTROL_REFRESH_MS);
+            boolean settling = change != null || managed != null && managed.request.viewport.recoverBy != 0;
+            main.postDelayed(refreshControls, settling ? CHANGE_WATCHDOG_MS : CONTROL_REFRESH_MS);
         }
     }
 
@@ -634,7 +606,7 @@ final class FreeformTask {
                         + " logical=" + request.originalBounds.toShortString() + " visual=" + visual.toShortString());
             }
             boolean recovering = viewport.recoverBy != 0;
-            if (!viewport.active || recovering || !target.equals(visual)) {
+            if (!viewport.active || viewport.republish || recovering || !target.equals(visual)) {
                 if (viewport.recoveryExitAttempted && sizeDrift) {
                     // A submitted exit normally reaches settleChange before this refresh.
                     // If Shell refused it, hand the task back without an orphan overlay.
@@ -644,10 +616,7 @@ final class FreeformTask {
                     log.accept("VIEWPORT_RECOVERY_RELEASED task=" + request.taskId);
                     return;
                 }
-                int result = managed.controls.isAttached()
-                        ? viewportWire.send(ViewportWire.PRESENT, request.token, target, request.viewport.client,
-                                managed.controls.pose(target))
-                        : viewportWire.send(ViewportWire.PRESENT, request.token, target, request.viewport.client);
+                int result = present(managed, target);
                 if (result != ViewportWire.APPLIED) {
                     if (recovering && now >= viewport.recoverBy && !viewport.recoveryExitAttempted) {
                         viewport.recoveryExitAttempted = true;
@@ -666,6 +635,7 @@ final class FreeformTask {
                 }
                 visual.set(target);
                 viewport.active = true;
+                viewport.republish = false;
                 viewport.recoverBy = 0;
                 viewport.recoveryExitAttempted = false;
             }
@@ -760,7 +730,7 @@ final class FreeformTask {
     }
 
     private boolean leaveWindow(Request request, Action action, Runnable after) {
-        if (managed == null || managed.request != request || change != null) {
+        if (managed == null || managed.request != request || change != null || windowDrag != null) {
             return false;
         }
         try {
@@ -821,7 +791,8 @@ final class FreeformTask {
     private void startChange(Action action, Docked source, Docked target, Object transaction, Runnable after,
             Object task, Rect bounds) {
         var operation = new TaskChange(++nextChangeId, action, SystemClock.uptimeMillis() + CHANGE_TIMEOUT_MS);
-        change = new Change(operation, source, target, after);
+        Managed prepared = target == null ? null : controlsFor(target.request);
+        change = new Change(operation, source, target, after, prepared);
         int taskId = target == null ? source.request.taskId : target.request.taskId;
         try {
             cancelMove();
@@ -829,10 +800,9 @@ final class FreeformTask {
             // Retire the old input windows before Shell can move the task away from them.
             // Keep managed until reconciliation, so a refused WCT can reattach its controls.
             if (source != null && managed != null) {
-                if (action != Action.MAXIMIZE) {
-                    viewportWire.send(ViewportWire.PREPARE_EXIT, source.request.token, null,
-                            source.request.viewport.client);
-                }
+                viewportWire.send(action == Action.MAXIMIZE ? ViewportWire.PREPARE_MAXIMIZE : ViewportWire.PREPARE_EXIT,
+                        source.request.token, null,
+                        source.request.viewport.client);
                 managed.controls.hide();
             }
             submit(transaction);
@@ -847,9 +817,23 @@ final class FreeformTask {
 
     private void onViewportReady(ViewportWire.Client client, long generation) {
         main.post(() -> {
+            if (generation != client.generation) return;
+            if (generation == 0 && inFlight != null && inFlight.target.viewport.client == client
+                    && inFlight.handoff != null && inFlight.handoff.waiting()) {
+                log.accept("VIEWPORT_VIDEO_HANDOFF_WAKE task=" + inFlight.target.taskId);
+                inFlight.check.run();
+                return;
+            }
             Change pending = change;
+            if (pending == null && managed != null && managed.request.viewport.client == client) {
+                managed.request.viewport.republish = true;
+                if (windowDrag == null) {
+                    refreshControls();
+                }
+                return;
+            }
             if (pending != null && !pending.operation.rollingBack() && pending.target != null
-                    && pending.target.request.viewport.client == client && generation == client.generation) {
+                    && pending.target.request.viewport.client == client) {
                 log.accept("VIEWPORT_WAKE op=" + pending.operation.id);
                 refreshControls();
             }
@@ -897,11 +881,18 @@ final class FreeformTask {
             if (!platform.isVisible().getBoolean(newTask) || !controlsAllowed(target.launcher, tasks)) return false;
             Viewport view = target.viewport;
             if (view.visual == null) return false;
-            if (op.action == Action.CREATE) {
+            if (op.action == Action.CREATE && !view.drawing) {
                 Rect initial = initialBounds(target);
                 if (!initial.isEmpty()) view.visual.set(initial);
             }
-            int result = viewportWire.send(ViewportWire.PRESENT, target.token, view.visual, view.client);
+            FreeformControls controls = pending.prepared.controls;
+            if (!controls.isAttached()) {
+                controls.prepare(view.visual, () -> {
+                    if (change == pending && !op.rollingBack()) refreshControls();
+                });
+                return false;
+            }
+            int result = present(pending.prepared, view.visual);
             if (result != ViewportWire.APPLIED) return false;
             view.active = true;
             log.accept("VIEWPORT_ATTACHED task=" + target.taskId + " visual=" + view.visual.toShortString()
@@ -919,10 +910,9 @@ final class FreeformTask {
         }
         if (target != null) {
             docked.remove(target.taskId);
-            attachControls(target, newTask);
+            managed = pending.prepared;
         }
         change = null;
-        if (target != null && managed == null) return true;
         log.accept((switch (op.action) {
             case MAXIMIZE -> "FREEFORM_MAXIMIZED task=" + source.taskId;
             case MINIMIZE -> "FREEFORM_MINIMIZED task=" + source.taskId;
@@ -936,13 +926,18 @@ final class FreeformTask {
 
     private void rollback(Change pending, Object oldTask, Object newTask, State oldState, State newState) {
         TaskChange op = pending.operation;
+        pending.prepared.controls.hide();
         op.beginRollback(SystemClock.uptimeMillis() + CHANGE_TIMEOUT_MS);
         log.accept("FREEFORM_ROLLBACK op=" + op.id + " source=" + oldState + " target=" + newState);
         try {
             boolean restoreOld = oldState == State.BACKGROUND || oldState == State.FOREGROUND;
             if (!restoreOld && newState != State.FLOATING) return;
             Object tx = platform.newTransaction().newInstance();
-            if (newState == State.FLOATING) setTaskMode(tx, newTask, FULLSCREEN, null, false);
+            if (newState == State.FLOATING) {
+                Request target = pending.target.request;
+                viewportWire.send(ViewportWire.PREPARE_EXIT, target.token, null, target.viewport.client);
+                setTaskMode(tx, newTask, FULLSCREEN, null, false);
+            }
             if (restoreOld && canOrganize(pending.source.request.launcher)) {
                 Rect bounds = restoredBounds(pending.source);
                 if (!bounds.isEmpty()) setFreeform(tx, oldTask, pending.source.request, bounds, op.id);
@@ -955,6 +950,7 @@ final class FreeformTask {
 
     private void reconcile(Change pending, State oldState, State newState) {
         if (pending.target != null) {
+            pending.prepared.controls.hide();
             Request target = pending.target.request;
             if (pending.operation.action == Action.RESTORE && newState == State.BACKGROUND) {
                 parkViewport(target);
@@ -962,6 +958,11 @@ final class FreeformTask {
                 docked.remove(target.taskId);
                 stopViewport(target);
             }
+        }
+        if (pending.source != null && oldState == State.FLOATING) {
+            Viewport previous = pending.source.request.viewport;
+            previous.active = previous.drawing = false;
+            previous.visual = new Rect(pending.source.windowBounds);
         }
         if (pending.source != null && oldState != State.FLOATING) {
             releaseControls();
@@ -986,7 +987,7 @@ final class FreeformTask {
             throw new IllegalStateException("Viewport activation refused");
         }
         view.visual = new Rect(visual);
-        view.active = false;
+        view.active = view.drawing = view.republish = false;
         view.recoverBy = 0;
         view.recoveryExitAttempted = false;
         log.accept("VIEWPORT_REQUEST task=" + request.taskId + " logical=" + request.originalBounds.toShortString()
@@ -1011,7 +1012,7 @@ final class FreeformTask {
         if (ticket != view.retirement) return;
         int status = viewportWire.send(command, request.token, null, view.client);
         if (status == ViewportWire.APPLIED || status == ViewportWire.GONE) {
-            view.active = false;
+            view.active = view.drawing = false;
             view.visual = null;
             if (attempt > 0) log.accept("VIEWPORT_RELEASE_CONFIRMED task=" + request.taskId);
         } else if (attempt < 8) {

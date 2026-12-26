@@ -9,7 +9,7 @@ import android.os.RemoteException;
 
 /** The private presentation extension on the existing window organizer Binder. */
 final class ViewportWire {
-    static final String DESCRIPTOR = "io.github.azip52.nativefloating.viewport.v4";
+    static final String DESCRIPTOR = "io.github.azip52.nativefloating.viewport.v5";
     static final int TRANSACTION = IBinder.LAST_CALL_TRANSACTION - 1741;
     static final int START = 1;
     static final int PRESENT = 2;
@@ -25,7 +25,9 @@ final class ViewportWire {
     static final int REJECTED = 0;
     static final int APPLIED = 1;
     static final int BUSY = 2;
-    static final int MAX_CONTROLS = 6;
+    static final int DRAW_PENDING = 4;
+    static final int FRAME_READY = 9;
+    static final int PREPARE_MAXIMIZE = 10;
 
     /** Unique per capture. The callback only wakes the main loop, which revalidates the task. */
     static final class Client extends Binder {
@@ -63,10 +65,11 @@ final class ViewportWire {
 
     private record Response(int status, Rect viewport) {}
 
-    record Chrome(IBinder window, Rect frame) {
+    record Chrome(IBinder window, Rect frame, boolean redraw) {
         void writeTo(Parcel data) {
             data.writeStrongBinder(window);
             data.writeTypedObject(frame, 0);
+            data.writeBoolean(redraw);
         }
     }
 
@@ -80,14 +83,18 @@ final class ViewportWire {
     }
 
     Rect capture(IBinder task, Client owner) {
-        return request(CAPTURE, task, null, owner).viewport;
+        return request(CAPTURE, task, null, owner, null).viewport;
     }
 
-    int send(int action, IBinder task, Rect visual, Client owner, Chrome... chrome) {
+    int send(int action, IBinder task, Rect visual, Client owner) {
+        return send(action, task, visual, owner, null);
+    }
+
+    int send(int action, IBinder task, Rect visual, Client owner, Chrome chrome) {
         return request(action, task, visual, owner, chrome).status;
     }
 
-    private Response request(int action, IBinder task, Rect visual, Client owner, Chrome... chrome) {
+    private Response request(int action, IBinder task, Rect visual, Client owner, Chrome chrome) {
         Parcel data = Parcel.obtain();
         Parcel reply = Parcel.obtain();
         try {
@@ -97,10 +104,8 @@ final class ViewportWire {
             data.writeTypedObject(visual, 0);
             data.writeStrongBinder(owner);
             data.writeLong(owner.generation);
-            data.writeInt(chrome.length);
-            for (Chrome item : chrome) {
-                item.writeTo(data);
-            }
+            data.writeBoolean(chrome != null);
+            if (chrome != null) chrome.writeTo(data);
             if (organizer.transact(TRANSACTION, data, reply, 0)) {
                 reply.readException();
                 int status = reply.readInt();

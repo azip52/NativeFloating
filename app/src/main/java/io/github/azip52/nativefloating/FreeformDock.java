@@ -169,6 +169,7 @@ final class FreeformDock {
         background.setColor(0xff252b38);
         background.setCornerRadius(iconSize * 0.25f);
         button.setBackground(background);
+        button.setSystemGestureExclusionRects(List.of(new Rect(0, 0, iconSize, iconSize)));
         button.setPadding(gap, gap, gap, gap);
         button.setScaleType(ImageButton.ScaleType.FIT_CENTER);
         String label = entry.packageName;

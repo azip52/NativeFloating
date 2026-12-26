@@ -47,6 +47,7 @@ final class TaskChange {
         boolean left = source == State.GONE || source == State.EXTERNAL
                 || (expands() && source == State.NONE)
                 || (action == Action.MAXIMIZE ? source == State.FOREGROUND : source == State.BACKGROUND);
+        if (action == Action.MAXIMIZE && (source == State.GONE || source == State.EXTERNAL)) return Step.RELEASE;
         if (left && !expands()) return Step.COMPLETE;
         if (expands() && (target == State.GONE || target == State.EXTERNAL)) return Step.ROLLBACK;
         if (now >= deadline) return expands() ? Step.ROLLBACK : Step.RELEASE;

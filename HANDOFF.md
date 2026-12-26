@@ -1,13 +1,17 @@
 # NativeFloating 开发交接
 
-开发统一在 `main`，当前版本为 **1.1-dev.2 / 27**。对照基线为 [1.0-dev.4 / 25](https://github.com/azip52/NativeFloating/tree/1.0-dev.4)，对应 [Actions #33](https://github.com/azip52/NativeFloating/actions/runs/51772467620)。基线运动阴影已通过验收。528 个录屏帧中有 294 个运动帧，未见独立投影脱离。
+开发统一在 `main`，当前版本为 **1.1-dev.3 / 28**。对照基线为 [1.0-dev.4 / 25](https://github.com/azip52/NativeFloating/tree/1.0-dev.4)，对应 [Actions #33](https://github.com/azip52/NativeFloating/actions/runs/51772467620)。基线运动阴影已通过验收。528 个录屏帧中有 294 个运动帧，未见独立投影脱离。
 
 ## 接手后的第一项测试
 
 `1.1-dev.1` 已验证按代次恢复、三应用交换和四次角标缩放。设置应用的原生尺寸漂移在 771 ms 后恢复。信息应用连续 9 次还原的六控件延迟中位数为 57 ms，10 次退出均无控件拖尾，仍有两次首帧全屏和一次收起前偏移。`1.1-dev.2` 在配对的起止事务内只对本次任务的 TO_FRONT 与 TO_BACK 处理可见性。核对 `VIEWPORT_GATE` 日志及首尾的实际图层位置，并覆盖最大化、交换和从桌面重新打开已收起应用。
 
-先验证受管任务的创建、收起、恢复、交换、最大化和关闭。核对 `VIEWPORT_SERVER_READY`、`QUICKSTEP_READY`，并检查每次操作的 `op`、`generation` 和最终任务模式。桌面和系统框架要加载同一个版本的 v4 协议。
+`1.1-dev.2` 的 12 次恢复和 13 次退出未采到全屏闪帧、偏移或控件残留，六控件分批出现的中位时差仍为 58.5 ms。
 
+统一验证受管任务的创建、收起、恢复、交换、最大化和关闭。核对 `VIEWPORT_SERVER_READY`、`QUICKSTEP_READY`，并检查每次操作的 `op`、`generation` 和最终任务模式。桌面和系统框架要加载同一个版本的 v5 协议。
+
+- `1.1-dev.3` 将控件合成一个窗口，首轮布局禁用输入。任务首显、缩放和 Home 收缩通过 `WindowState.applyWithNextDraw` 串接，`FrameOrder` 拒绝过期重绘。检查 `VIEWPORT_DRAW_MERGED`、SurfaceFlinger 图层和最终输入区域。透明缓冲不代表按钮已经可见。
+- `MediaHandoff` 只在首次创建横屏 VLC 播放页时生效。检查 `VIEWPORT_STOP_WATCH_READY` 与 `VIEWPORT_VIDEO_HANDOFF_WAKE`，复核采用与切换相同的 96 ms 周期，最长等待 1.2 秒。首图仍由播放器决定。
 - `TaskChange` 对照两侧任务和截止时间推进变更。恢复时从 `FREEFORM_MODE_CONFIRMED` 到 `VIEWPORT_ATTACHED` 分别对应模式确认与合成请求成功。后者不保证物理屏幕已经显示。系统侧就绪通知可触发 `VIEWPORT_WAKE`，漏报时有 96 ms 核对。稳定态保留 250 ms 检查。
 - `ViewportSession` 区分捕获、启动、呈现、收起和释放。收起保留快照，过期回调不能移动新一代窗口。交换失败时观察 `FREEFORM_ROLLBACK` 和 `FREEFORM_RECONCILED`。出现 `VIEWPORT_RELEASE_UNCONFIRMED` 必须检查实际任务、图层及输入。任务查询和平台反射绑定在 `TaskPlatform`。
 - 复测竖屏信息应用连续收起、还原和关闭，比较首个可见框、最后可见框、六控件齐全和撤除时刻。基线 12 次恢复的控件延迟中位数为 285 ms，12 次收起及 2 次关闭中 11 次有短暂残留。用 SurfaceFlinger 图层和录像判断，不能仅看客户端成功日志。
@@ -56,9 +60,9 @@
 | 已展开浮窗的导航 | [FloatingNavigation.java](app/src/main/java/io/github/azip52/nativefloating/FloatingNavigation.java) 在 Quickstep 导航区域内跟踪单指输入。[FloatingSwipe.java](app/src/main/java/io/github/azip52/nativefloating/FloatingSwipe.java) 区分快速松手与上滑后约 140 ms 的停顿。这是另一条路径，调整它不会改变创建阈值。 |
 | 任务状态、图标交换、拖动恢复 | [FreeformTask.java](app/src/main/java/io/github/azip52/nativefloating/FreeformTask.java) 中 `managed` 表示当前展开任务，`docked` 保存已收起任务，`change` 跟踪尚待系统确认的切换。重点看 `setFreeform`、`presentMove`、`refreshExpanded` 和 `settleChange`。任务身份同时核对 token，任务 ID 用于定位日志。 |
 | 固定逻辑视口、同步合成 | [ViewportWire.java](app/src/main/java/io/github/azip52/nativefloating/ViewportWire.java) 传递捕获、启动、呈现和停止请求。[ViewportServer.java](app/src/main/java/io/github/azip52/nativefloating/ViewportServer.java) 在受管任务上把任务与控件的位置写入同一事务。[ViewportLayout.java](app/src/main/java/io/github/azip52/nativefloating/ViewportLayout.java) 处理交给客户端的布局配置、窗口坐标和 insets。 |
-| 控件热区与拖动几何 | [FreeformControls.java](app/src/main/java/io/github/azip52/nativefloating/FreeformControls.java) 负责固定大小的控件窗口与绘制，[DragPlacement.java](app/src/main/java/io/github/azip52/nativefloating/DragPlacement.java) 计算角标、尺寸与边界，[FreeformDock.java](app/src/main/java/io/github/azip52/nativefloating/FreeformDock.java) 管理侧边图标。 |
+| 控件热区与拖动几何 | [FreeformControls.java](app/src/main/java/io/github/azip52/nativefloating/FreeformControls.java) 负责单个透明窗口、绘制和局部触摸区，[DragPlacement.java](app/src/main/java/io/github/azip52/nativefloating/DragPlacement.java) 计算角标、尺寸与边界，[FreeformDock.java](app/src/main/java/io/github/azip52/nativefloating/FreeformDock.java) 管理侧边图标。 |
 
-`VIEWPORT_ATTACHED` 表示固定视口已接入。若看到 `VIEWPORT_NATIVE_PATH` 或 `VIEWPORT_NATIVE_FALLBACK`，当前走的是原生边界降级路径，排查布局或判定等比缩放前要先区分这两种状态。
+`VIEWPORT_ATTACHED` 表示固定视口已接入。固定视口不可用时保留原生手势。
 
 ## 过往故障与修复依据
 
@@ -84,7 +88,7 @@
 
 ## 安装流程与后续回归
 
-每次安装成功并核对 `versionName`、`versionCode` 后，对本次安装使用的设备执行 `adb -s <serial> reboot`，随即在对话中提示用户解锁。设备重连后，确认 `sys.boot_completed=1`、当前用户状态为 `RUNNING_UNLOCKED` 且锁屏已解除，再继续测试。尽早采集本次启动的 `NativeFloating` 日志，核对系统框架和 Pixel Launcher 的加载标记。若作用域缺失，请用户在 LSPosed 中启用相应作用域。
+每次安装成功并核对 `versionName`、`versionCode` 后，对本次安装使用的设备执行 `adb -s <serial> reboot`。若重启后仍需要密码，再提示用户解锁。设备重连后，确认 `sys.boot_completed=1`、当前用户状态为 `RUNNING_UNLOCKED` 且锁屏已解除，再继续测试。尽早采集本次启动的 `NativeFloating` 日志，核对系统框架和 Pixel Launcher 的加载标记。若作用域缺失，请用户在 LSPosed 中启用相应作用域。
 
 | 优先级 | 操作 | 通过依据 |
 | --- | --- | --- |

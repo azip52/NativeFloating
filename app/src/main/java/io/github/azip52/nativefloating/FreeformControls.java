@@ -7,6 +7,8 @@ import android.graphics.Insets;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
+import android.graphics.Region;
+import android.widget.FrameLayout;
 import android.hardware.display.DisplayManager;
 import android.view.Display;
 import android.view.Gravity;
@@ -19,7 +21,7 @@ import android.view.WindowMetrics;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Fixed-size control surfaces positioned from the displayed task frame. */
+/** One buffer for the caption and both corners. Transparent space belongs to the task. */
 final class FreeformControls {
     static final String OVERLAY_PERMISSION = "android.permission.SYSTEM_APPLICATION_OVERLAY";
     static final String WINDOW_TITLE = "NativeFloating controls";
@@ -35,7 +37,12 @@ final class FreeformControls {
     private final float density;
     private final int handleWidth;
     private final Rect lastBounds = new Rect();
+    private final FrameLayout root;
+    private final WindowManager.LayoutParams layout;
+    private Region hit = new Region();
     private boolean attached;
+    private boolean enabled;
+    private boolean drawing;
 
     FreeformControls(Context launcher, Runnable focus, Runnable maximize, Runnable minimize, Runnable close,
             DragTouch.Callbacks move, DragTouch.Callbacks resizeLeft, DragTouch.Callbacks resizeRight) {
@@ -49,6 +56,27 @@ final class FreeformControls {
         windows = context.getSystemService(WindowManager.class);
         density = context.getResources().getDisplayMetrics().density;
         handleWidth = px(HANDLE_LENGTH_DP + 4) + 2 * HANDLE_BACKGROUND_PX;
+        root = new FrameLayout(context) {
+            @Override protected void onAttachedToWindow() {
+                super.onAttachedToWindow();
+                updateInput();
+            }
+
+            @Override protected void dispatchDraw(Canvas canvas) {
+                if (drawing) super.dispatchDraw(canvas);
+            }
+        };
+        root.setMotionEventSplittingEnabled(false);
+        layout = new WindowManager.LayoutParams(1, 1, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                        | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE, PixelFormat.TRANSLUCENT);
+        layout.gravity = Gravity.TOP | Gravity.LEFT;
+        layout.setFitInsetsTypes(0);
+        layout.setTitle(WINDOW_TITLE);
+        layout.windowAnimations = 0;
         items.add(new Control(context, Part.MAXIMIZE, "恢复全屏", maximize, null));
         items.add(new Control(context, Part.MINIMIZE, "收起浮窗", minimize, null));
         items.add(new Control(context, Part.MOVE, "移动浮窗", focus, move));
@@ -83,47 +111,87 @@ final class FreeformControls {
         safe.inset(overhang, 0, overhang, overhang);
     }
 
-    boolean show(Rect bounds) {
-        if (attached && lastBounds.equals(bounds)) {
-            return false;
-        }
-        boolean newlyAttached = !attached;
-        syncWindows(bounds, true);
-        lastBounds.set(bounds);
-        attached = true;
-        return newlyAttached;
+    private Rect outer(Rect bounds) {
+        int overhang = DragPlacement.cornerOverhang(density);
+        return new Rect(bounds.left - overhang, bounds.top, bounds.right + overhang, bounds.bottom + overhang);
     }
 
-    ViewportWire.Chrome[] pose(Rect bounds) {
-        var chrome = new ArrayList<ViewportWire.Chrome>(items.size());
-        int offset = captionOffset(bounds);
-        for (Control item : items) {
-            if (item.shown && item.visibleAt(offset) && item.view.getWindowToken() != null) {
-                chrome.add(new ViewportWire.Chrome(item.view.getWindowToken(), frame(item, bounds, offset)));
+    // Prepare an empty buffer with no input. A posted callback runs after the first relayout.
+    void prepare(Rect bounds, Runnable ready) {
+        if (attached) return;
+        drawing = enabled = false;
+        layout.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        layout.alpha = 0;
+        place(bounds);
+        root.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override public void onLayoutChange(View v, int l, int t, int r, int b,
+                    int oldL, int oldT, int oldR, int oldB) {
+                root.removeOnLayoutChangeListener(this);
+                root.post(ready);
             }
+        });
+        windows.addView(root, layout);
+        attached = true;
+    }
+
+    void retryDraw() { drawing = false; }
+
+    ViewportWire.Chrome pose(Rect bounds) {
+        if (!attached || root.getWindowToken() == null) return null;
+        boolean redraw = !drawing || bounds.width() != lastBounds.width() || bounds.height() != lastBounds.height();
+        return new ViewportWire.Chrome(root.getWindowToken(), outer(bounds), redraw);
+    }
+
+    void draw(Rect bounds) {
+        drawing = true;
+        layout.alpha = 1;
+        place(bounds);
+        windows.updateViewLayout(root, layout);
+        root.invalidate();
+    }
+
+    boolean show(Rect bounds) {
+        if (enabled && lastBounds.equals(bounds)) return false;
+        boolean first = !enabled;
+        drawing = enabled = true;
+        layout.alpha = 1;
+        layout.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        place(bounds);
+        if (attached) {
+            windows.updateViewLayout(root, layout);
+        } else {
+            windows.addView(root, layout);
+            attached = true;
         }
-        return chrome.toArray(new ViewportWire.Chrome[0]);
+        return first;
     }
 
-    private int captionOffset(Rect bounds) {
-        return DragPlacement.captionOffset(bounds.width(), px(28), px(2), px(3), handleWidth);
+    private void updateInput() {
+        var surface = root.getRootSurfaceControl();
+        if (surface != null) surface.setTouchableRegion(enabled ? new Region(hit) : new Region());
     }
 
-    /** Keep active resize inputs attached while crossing the caption threshold mid-gesture. */
-    void afterDragFrame(Rect bounds) {
-        syncWindows(bounds, false);
-        lastBounds.setEmpty();
-    }
-
-    private void syncWindows(Rect bounds, boolean settle) {
-        int offset = captionOffset(bounds);
+    private void place(Rect bounds) {
+        Rect box = outer(bounds);
+        layout.x = box.left;
+        layout.y = box.top;
+        layout.width = box.width();
+        layout.height = box.height();
+        int offset = DragPlacement.captionOffset(bounds.width(), px(28), px(2), px(3), handleWidth);
+        Region region = new Region();
         for (Control item : items) {
             if (!item.visibleAt(offset)) {
-                item.hide();
-            } else if (settle || !item.shown) {
-                item.show(frame(item, bounds, offset));
+                item.view.setVisibility(View.GONE);
+                continue;
             }
+            Rect f = frame(item, bounds, offset);
+            f.offset(-box.left, -box.top);
+            item.place(f);
+            region.op(f, Region.Op.UNION);
         }
+        lastBounds.set(bounds);
+        hit = region;
+        updateInput();
     }
 
     private Rect frame(Control item, Rect bounds, int offset) {
@@ -158,10 +226,14 @@ final class FreeformControls {
 
     void hide() {
         cancelDrag();
-        for (Control item : items) {
-            item.hide();
+        if (attached) {
+            try {
+                windows.removeViewImmediate(root);
+            } catch (IllegalArgumentException alreadyDetached) {
+                // Display was removed.
+            }
         }
-        attached = false;
+        attached = enabled = drawing = false;
         lastBounds.setEmpty();
     }
 
@@ -171,25 +243,17 @@ final class FreeformControls {
         final Part part;
         final View view;
         final DragTouch touch;
-        final WindowManager.LayoutParams layout;
-        boolean shown;
+        final FrameLayout.LayoutParams layout;
 
         Control(Context context, Part part, String label, Runnable action, DragTouch.Callbacks drag) {
             this.part = part;
             boolean corner = part == Part.LEFT || part == Part.RIGHT;
             int size = corner ? DragPlacement.cornerSize(density) : px(28);
             int width = part == Part.MOVE ? handleWidth : size;
-            layout = new WindowManager.LayoutParams(width, size,
-                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                            | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
-                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                    PixelFormat.TRANSLUCENT);
-            layout.gravity = Gravity.TOP | Gravity.LEFT;
-            layout.setFitInsetsTypes(0);
-            layout.setTitle(WINDOW_TITLE);
-
+            layout = new FrameLayout.LayoutParams(width, size, Gravity.TOP | Gravity.LEFT);
             view = new ControlView(context, part);
+            root.addView(view, layout);
+            if (corner) view.setSystemGestureExclusionRects(List.of(new Rect(0, 0, width, size)));
             view.setContentDescription(label);
             touch = drag == null ? null : new DragTouch(view, drag);
             if (touch != null) {
@@ -208,30 +272,12 @@ final class FreeformControls {
             return offset >= 0 || part == Part.LEFT || part == Part.RIGHT;
         }
 
-        void show(Rect frame) {
-            if (shown && layout.x == frame.left && layout.y == frame.top) {
-                return;
-            }
-            layout.x = frame.left;
-            layout.y = frame.top;
-            if (shown) {
-                windows.updateViewLayout(view, layout);
-            } else {
-                windows.addView(view, layout);
-                shown = true;
-            }
-        }
-
-        void hide() {
-            if (!shown) {
-                return;
-            }
-            shown = false;
-            try {
-                windows.removeViewImmediate(view);
-            } catch (IllegalArgumentException alreadyDetached) {
-                // The display may have disposed of the control already.
-            }
+        void place(Rect f) {
+            view.setVisibility(View.VISIBLE);
+            if (layout.leftMargin == f.left && layout.topMargin == f.top) return;
+            layout.leftMargin = f.left;
+            layout.topMargin = f.top;
+            view.setLayoutParams(layout);
         }
     }
 

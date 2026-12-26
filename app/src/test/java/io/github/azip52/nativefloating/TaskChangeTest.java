@@ -51,6 +51,13 @@ public class TaskChangeTest {
     }
 
     @Test
+    public void lostOwnershipIsNotSuccessfulMaximization() {
+        TaskChange op = new TaskChange(5, MAXIMIZE, 2000);
+        assertEquals(RELEASE, op.observe(GONE, NONE, 10));
+        assertEquals(RELEASE, op.observe(EXTERNAL, NONE, 11));
+    }
+
+    @Test
     public void presentationTimeoutRollsBothTasksBackOnce() {
         TaskChange op = new TaskChange(5, RESTORE, 2000);
         assertEquals(PRESENT, op.observe(BACKGROUND, FLOATING, 1999));
