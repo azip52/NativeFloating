@@ -1,8 +1,22 @@
 # NativeFloating 开发交接
 
-开发统一在 `main`，当前版本为 **1.1-dev.6 / 31**。对照基线为 [1.0-dev.4 / 25](https://github.com/azip52/NativeFloating/tree/1.0-dev.4)，对应 [Actions #33](https://github.com/azip52/NativeFloating/actions/runs/51772467620)。基线运动阴影已通过验收。528 个录屏帧中有 294 个运动帧，未见独立投影脱离。
+开发统一在 `main`，当前版本为 **1.2-dev.4 / 35**。对照基线为 [1.0-dev.4 / 25](https://github.com/azip52/NativeFloating/tree/1.0-dev.4)，对应 [Actions #33](https://github.com/azip52/NativeFloating/actions/runs/51772467620)。基线运动阴影已通过验收。528 个录屏帧中有 294 个运动帧，未见独立投影脱离。
 
-## 本轮统一验收
+## 1.2 概览引导验收
+
+[Actions #44](https://github.com/azip52/NativeFloating/actions/runs/51899711116) 已运行 53 项单元测试并打包 [693b6a8](https://github.com/azip52/NativeFloating/commit/693b6a846d28d685379d15298970fb735ae725bb)。调试 APK 的 SHA-256 为 `48e97ec1cbf14767763dac8d69e6a7d7f6227b6e2a71dfd08d52ae4948c8ff44`。Pixel 11 Pro XL，Android 17，Pixel 启动器 17 / 907。已核对安装后的包摘要、`VIEWPORT_SERVER_READY` 和 `QUICKSTEP_READY ... guide=true`。
+
+- `1.2-dev.4` 在默认方向策略下验证了 90°、270° 两种横屏。从计算器长滑，顶部 360 px 显示阴影，两次均创建浮窗。Android 可能在 2404 × 1080 的横屏应用上方合成 1080 × 2404 的竖向 Launcher 画布。手势尺寸和方向统一读取同一份 DisplayInfo，绘制时才把阴影转入根视图坐标。全局强制横屏会改变系统的卡片轨迹，应与默认方向策略分开验收。
+- 竖屏中线位于 Y=1202，触发区下缘位于 Y≈801.33。从 Y=2360 起手，在 Y=801 松手成功创建，越线后回到 Y=802 松手保留概览。三次短滑回桌面的 527 帧录屏中未采到首行提示。其他逻辑尺寸和侧边导航由单元测试覆盖，尚未在其他机型上验证。
+
+- `1.2-dev.1` 的文字与阴影在同一 Launcher 绘制层，高位拖动时文字被实时应用表面盖住。`1.2-dev.2` 将单行提示放在不接收触摸或焦点的独立小窗口中，白字带半透明深色底，阴影仍在当前卡片后方。松手即撤下提示，成功创建时邻卡保持隐藏到 Home 交接，取消则恢复。
+- `1.2-dev.2` 普通短滑会短暂显示首行提示。用计算器从 (531,2392) 滑至 (531,1904)，时长 225 ms，三次短滑共采到 9 帧文字。`1.2-dev.3` 在距底部六分之一到三分之一之间等待 Quickstep 的概览停顿信号，持续滑至三分之一可直接显示。相同三次短滑的 528 帧录屏中未采到提示。停在 Y=1710 时仍能显示首行提示。
+- 1080 × 2404 下，计算器连续手势 Y=1710 → 1120 → 695 → 975 → 1520 依次进入提示、引导、可松手、引导、提示状态。截图同一处背景的绿色通道为 53 → 41 → 26 → 41 → 53。邻卡和底部操作随回拖恢复。由 Y=2360 起手并在 Y=801 松手，系统目标 RECENTS，成功创建。
+- 运行时使用 `OtherActivityInputConsumer.onMotionEvent`，MOVE 先交给 Quickstep 创建处理器，UP 在原方法之前读取。不要用 Launcher 的缩放进度或从按下位置累计的位移代替显示坐标。横向偏移达到横跨方向尺寸的 1/5 或导航轴长的 1/4 中较小者，整次手势交还系统。
+- 同一手势两次进入触发区只有一次震动请求。越过半屏再横向滑动恢复邻卡，取消及回拖均无意外创建。验证取消时检查 Quickstep 收到的实际事件。此设备的 Monkey 脚本指定 CANCEL 时可能实际派发 UP，不能作为取消证据。用连续滑动到触发区后注入 `input motionevent CANCEL` 复测，确认 Quickstep 收到 `ACTION_CANCEL`、提示窗口移除且没有浮窗交接。
+- 设置、信息、计算器占满三个名额后，时钟的长滑没有引导或震动请求。释放一个名额后时钟成功创建。侧边图标交换、收起、恢复、最大化、关闭、浮窗焦点下的 Home 和最近任务手势均通过。结束时测试机恢复自动旋转和默认方向策略，无提示、浮窗控件或侧边图标残留。
+
+## 1.1 统一验收
 
 [Actions #40](https://github.com/azip52/NativeFloating/actions/runs/51891577079) 已运行 48 项单元测试并打包 [26e310a](https://github.com/azip52/NativeFloating/commit/26e310ac94acb83f5f0a8a77454014c6062b59ae)。调试 APK 的 SHA-256 为 `4163a03c78b28ff3ec784436f18bbd8c35ce424e4768dcb94f71dbdcaa96c8c8`。Pixel 11 Pro XL 的系统框架和 Pixel Launcher 已加载同版模块。
 
@@ -55,7 +69,7 @@
 
 ## 用户已确定的交互
 
-- **创建**只有一个入口。从前台应用底部开始一次连续上滑，经过概览时手指保持按下，滑到距屏幕顶部约三分之一。实现阈值是导航轴长度的三分之二。首次越线立即请求一次 30 ms 系统强度震动，同一手势只反馈一次。松手时再次核对距离、系统结束目标和任务身份，回拖可取消创建。
+- **创建**只有一个入口。从前台应用底部开始一次连续上滑，经过概览时手指保持按下。按实际手指位置判定，半屏时隐藏邻卡，进入顶部三分之一后加深阴影。首次越线立即请求一次 30 ms 系统强度震动，同一手势只反馈一次。松手时再次核对位置、系统结束目标和任务身份，回拖可取消创建。
 - **窗口**保留原应用任务、逻辑宽高、密度及内容方向。左右底角等比缩放，固定对侧上角。最小、默认、最大宽度目标约为屏宽的 28%、56%、84%，受安全区域约束。横屏视频进入竖屏桌面后仍保留横向内容比例。
 - **控件**位于圆角窗口内，按钮是固定尺寸的浅灰圆底、深灰图标并带阴影。顶部横条用于移动，按后续反馈加长并增加 2 px 深灰衬边。底角白色弧线指示缩放。最大化将原任务还给前台，最小化收成侧边图标，关闭将任务退到后台并移除其浮窗入口。后台进程生命周期由 Android 管理。
 - **多应用**最多管理三个不同应用，同时最多展开一个。名额未满时，从新的前台全屏应用长上滑会自动收起当前浮窗并展开新任务。点击侧边图标时，当前浮窗收起，目标恢复原有位置与大小。图标支持沿边上下拖动和跨屏换边。窗口和图标在普通应用之上，锁屏和系统确认界面优先。
@@ -68,7 +82,8 @@
 | 需要改什么 | 从哪里读起 |
 | --- | --- |
 | 模块加载、系统版本、作用域 | [NativeFloatingModule.java](app/src/main/java/io/github/azip52/nativefloating/NativeFloatingModule.java) 校验 API 37 和 Pixel Launcher 进程，分别在 Launcher 和 `system_server` 安装钩子。 |
-| 从全屏创建浮窗、触觉反馈 | [QuickstepProbe.java](app/src/main/java/io/github/azip52/nativefloating/QuickstepProbe.java) 与 [OverviewSwipe.java](app/src/main/java/io/github/azip52/nativefloating/OverviewSwipe.java) 采样连续位移，在 Home 转场完成后交接原任务。 |
+| 从全屏创建浮窗、触觉反馈 | [QuickstepProbe.java](app/src/main/java/io/github/azip52/nativefloating/QuickstepProbe.java) 从 OtherActivityInputConsumer 读取同一触摸流，把 MOVE 和 UP 屏幕坐标交给 [OverviewSwipe.java](app/src/main/java/io/github/azip52/nativefloating/OverviewSwipe.java)。仅松手后准备视口，在 Home 转场完成后交接原任务。 |
+| 概览引导 | [OverviewGuide.java](app/src/main/java/io/github/azip52/nativefloating/OverviewGuide.java) 只调整邻卡及操作区的 transitionAlpha。阴影画在 Launcher 根视图，只有单行文字使用无焦点、不可触摸的提示窗口，避开实时任务表面遮挡。 |
 | 已展开浮窗的导航 | [FloatingNavigation.java](app/src/main/java/io/github/azip52/nativefloating/FloatingNavigation.java) 在 Quickstep 导航区域内跟踪单指输入。[FloatingSwipe.java](app/src/main/java/io/github/azip52/nativefloating/FloatingSwipe.java) 区分快速松手与上滑后约 140 ms 的停顿。这是另一条路径，调整它不会改变创建阈值。 |
 | 任务状态、图标交换、拖动恢复 | [FreeformTask.java](app/src/main/java/io/github/azip52/nativefloating/FreeformTask.java) 中 `managed` 表示当前展开任务，`docked` 保存已收起任务，`change` 跟踪尚待系统确认的切换。重点看 `setFreeform`、`presentMove`、`refreshExpanded` 和 `settleChange`。任务身份同时核对 token，任务 ID 用于定位日志。 |
 | 固定逻辑视口、同步合成 | [ViewportWire.java](app/src/main/java/io/github/azip52/nativefloating/ViewportWire.java) 传递捕获、启动、呈现和停止请求。[ViewportServer.java](app/src/main/java/io/github/azip52/nativefloating/ViewportServer.java) 在受管任务上把任务与控件的位置写入同一事务。[ViewportLayout.java](app/src/main/java/io/github/azip52/nativefloating/ViewportLayout.java) 处理交给客户端的布局配置、窗口坐标和 insets。 |
