@@ -1,14 +1,19 @@
 package io.github.azip52.nativefloating;
 
 import android.animation.ValueAnimator;
+import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.PixelFormat;
 import android.graphics.Typeface;
+import android.hardware.input.InputManager;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
 import android.view.WindowInsets;
+import android.view.WindowManager;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -19,7 +24,7 @@ import io.github.azip52.nativefloating.OverviewSwipe.Edge;
 import io.github.azip52.nativefloating.OverviewSwipe.Phase;
 import io.github.azip52.nativefloating.OverviewSwipe.Screen;
 
-/** A non-interactive decoration on the launcher's own root. Never changes task layout or live surfaces. */
+/** The live app surface sits above Launcher. Keep the shade behind it and only the text in front. */
 final class OverviewGuide extends View implements ViewTreeObserver.OnPreDrawListener,
         View.OnAttachStateChangeListener {
     record Binding(Field panel, Class<?> card, Method byId, Method running, Method actions, Method clear,
@@ -41,7 +46,7 @@ final class OverviewGuide extends View implements ViewTreeObserver.OnPreDrawList
     private final Screen screen;
     private final int taskId;
     private final Consumer<String> log;
-    private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Hint hint;
     private final Paint shade = new Paint();
     private final IdentityHashMap<View, Float> masked = new IdentityHashMap<>();
     private final ValueAnimator fade = ValueAnimator.ofFloat(0f, 1f);
@@ -58,12 +63,8 @@ final class OverviewGuide extends View implements ViewTreeObserver.OnPreDrawList
         this.screen = screen;
         this.taskId = taskId;
         this.log = log;
-        float density = getResources().getDisplayMetrics().density;
-        text.setColor(Color.WHITE);
-        text.setTextAlign(Paint.Align.CENTER);
-        text.setTextSize(16f * density);
-        text.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        text.setShadowLayer(4f * density, 0, density, 0x99000000);
+        hint = new Hint(getContext().createWindowContext(root.getDisplay(),
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null), screen);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         fade.setDuration(90);
         fade.addUpdateListener(a -> {
@@ -79,6 +80,7 @@ final class OverviewGuide extends View implements ViewTreeObserver.OnPreDrawList
     void show(Phase next) {
         if (closed || next == phase) return;
         phase = next;
+        hint.showPhase(phase);
         boolean focus = next == Phase.GUIDE || next == Phase.READY;
         if (focused != focus) {
             focused = focus;
@@ -93,6 +95,7 @@ final class OverviewGuide extends View implements ViewTreeObserver.OnPreDrawList
     // Keep siblings suppressed through a successful Home handoff, without leaving a hint on screen.
     void released() {
         phase = Phase.HIDDEN;
+        hint.hideHint();
         invalidate();
     }
 
@@ -161,6 +164,7 @@ final class OverviewGuide extends View implements ViewTreeObserver.OnPreDrawList
         if (closed) return;
         closed = true;
         fade.cancel();
+        hint.hideHint();
         restore();
         recents.removeOnAttachStateChangeListener(this);
         ViewTreeObserver observer = root.getViewTreeObserver();
@@ -175,8 +179,6 @@ final class OverviewGuide extends View implements ViewTreeObserver.OnPreDrawList
         if (phase == Phase.HIDDEN || phase == Phase.NATIVE || closed) return;
         float width = getWidth();
         float height = getHeight();
-        float cx = width / 2f;
-        float cy = height * .105f;
         if (amount > 0f) {
             shade.setColor(Color.BLACK);
             shade.setAlpha(Math.round((phase == Phase.READY ? 128 : 56) * amount));
@@ -186,18 +188,88 @@ final class OverviewGuide extends View implements ViewTreeObserver.OnPreDrawList
                 float span = screen.boundary() * width / screen.width();
                 float left = screen.edge() == Edge.LEFT ? width - span : 0;
                 canvas.drawRect(left, 0, left + span, height, shade);
-                cx = left + span / 2f;
-                cy = height / 2f;
             }
         }
-        String label = phase == Phase.HINT ? "继续上滑开启浮窗"
-                : phase == Phase.READY ? "松开开启浮窗" : "拖动到此处开启浮窗";
-        WindowInsets insets = root.getRootWindowInsets();
-        if (insets != null) {
-            int top = insets.getInsetsIgnoringVisibility(
+    }
+
+    private static final class Hint extends View {
+        private static final String CONTINUE = "继续上滑开启浮窗";
+        private static final String DRAG = "拖动到此处开启浮窗";
+        private static final String RELEASE = "松开开启浮窗";
+        private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint contrast = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Screen screen;
+        private final WindowManager windows;
+        private final WindowManager.LayoutParams layout;
+        private final int top;
+        private String label;
+        private boolean attached;
+
+        Hint(Context context, Screen screen) {
+            super(context);
+            this.screen = screen;
+            windows = context.getSystemService(WindowManager.class);
+            float density = getResources().getDisplayMetrics().density;
+            text.setColor(Color.WHITE);
+            text.setTextAlign(Paint.Align.CENTER);
+            text.setTextSize(Math.min(16f * density, screen.width() / 12f));
+            text.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            text.setShadowLayer(3f * density, 0, density, 0xaa000000);
+            contrast.setColor(0xbf111318);
+            setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            int width = (int) Math.ceil(text.measureText(DRAG) + 24 * density);
+            int height = Math.round(text.getTextSize() + 16 * density);
+            layout = new WindowManager.LayoutParams(width, height,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                            | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED, PixelFormat.TRANSLUCENT);
+            layout.gravity = Gravity.TOP | Gravity.LEFT;
+            layout.setFitInsetsTypes(0);
+            layout.setTitle("NativeFloating overview hint");
+            layout.alpha = context.getSystemService(InputManager.class).getMaximumObscuringOpacityForTouch();
+            layout.windowAnimations = 0;
+            layout.setCanPlayMoveAnimation(false);
+            int inset = windows.getMaximumWindowMetrics().getWindowInsets().getInsetsIgnoringVisibility(
                     WindowInsets.Type.statusBars() | WindowInsets.Type.displayCutout()).top;
-            cy = Math.max(cy, top + text.getTextSize());
+            top = Math.max(inset + Math.round(5 * density), Math.round(screen.height() * .07f) - height / 2);
         }
-        canvas.drawText(label, cx, cy - (text.ascent() + text.descent()) / 2f, text);
+
+        void showPhase(Phase phase) {
+            label = phase == Phase.HINT ? CONTINUE : phase == Phase.READY ? RELEASE : DRAG;
+            boolean side = screen.edge() != Edge.BOTTOM && phase != Phase.HINT;
+            float cx = !side ? screen.width() / 2f : screen.edge() == Edge.LEFT
+                    ? screen.width() - screen.boundary() / 2 : screen.boundary() / 2;
+            int x = Math.round(cx - layout.width / 2f);
+            int y = side ? (screen.height() - layout.height) / 2 : top;
+            boolean moved = x != layout.x || y != layout.y;
+            layout.x = x;
+            layout.y = y;
+            if (!attached) {
+                windows.addView(this, layout);
+                attached = true;
+            } else if (moved) {
+                windows.updateViewLayout(this, layout);
+            }
+            invalidate();
+        }
+
+        void hideHint() {
+            if (!attached) return;
+            attached = false;
+            try {
+                windows.removeViewImmediate(this);
+            } catch (IllegalArgumentException detached) {
+                // The display or window token was already removed. Still restore the task cards.
+            }
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            float x = getWidth() / 2f;
+            float y = getHeight() / 2f;
+            float halfWidth = text.measureText(label) / 2f + text.getTextSize() * .66f;
+            canvas.drawRoundRect(x - halfWidth, 0, x + halfWidth, getHeight(), y, y, contrast);
+            canvas.drawText(label, x, y - (text.ascent() + text.descent()) / 2f, text);
+        }
     }
 }
