@@ -1,5 +1,11 @@
 # NativeFloating 1.3
 
+[![构建状态](https://img.shields.io/github/actions/workflow/status/azip52/NativeFloating/android.yml?branch=main&label=Build%20NativeFloating&logo=github)](https://github.com/azip52/NativeFloating/actions/workflows/android.yml)
+![Powered by GPT-6.3-Astra](https://img.shields.io/badge/Powered%20by-GPT--6.3--Astra-202938)
+![Xposed Module](https://img.shields.io/badge/Xposed-Module-007ec6)
+![Android 17 · API 37](https://img.shields.io/badge/Android-17%20%28API%2037%29-3c9b44?logo=android)
+![Android SDK target 36](https://img.shields.io/badge/Android%20SDK-target%2036-82b600?logo=android)
+
 > **由 GPT-6.3-Astra 开发**
 >
 > **[前往 GitHub Actions 下载 1.3](https://github.com/azip52/NativeFloating/actions/runs/51901774535)** · 仅通过 Actions 构建产物分发，不提供 GitHub Releases。
@@ -8,11 +14,19 @@
 
 ## 安装前确认
 
-- 手机运行 **Android 17**，使用 **Pixel 启动器**和**手势导航**。其他系统版本或桌面暂不支持。
+- **仅适用于运行 Android 17（API 37）的原生或类原生系统**，需使用 **Pixel 启动器**和**手势导航**。
+- 开发和测试使用 **Google Pixel 11 Pro XL**，运行 **Android 17**。
 - 手机已取得 Root 权限，并安装支持现代 Xposed 模块的框架，如 Vector 或兼容的 LSPosed 版本。
 - 想放入浮窗的应用需要支持多窗口。
 
 ## 下载与启用
+
+> [!IMPORTANT]
+> **升级前请注意**
+>
+> 每次 GitHub Actions 构建的 APK 签名都不同，Android 通常会拒绝覆盖安装。下载新版 APK 后，请**先卸载旧版 NativeFloating，再安装新版**，然后重新启用模块并确认两个作用域。
+>
+> 如果设备已使用「核心破解」，即使覆盖安装成功，也不能证明新旧 APK 的签名一致。请只从本仓库的 Actions 下载 APK。
 
 1. 登录 GitHub，打开 [NativeFloating 1.3 的构建页面](https://github.com/azip52/NativeFloating/actions/runs/51901774535)。
 2. 在运行详情页下方找到 **Artifacts（构建产物）**，点击 **NativeFloating-debug**。解压下载的 ZIP，将其中的 `app-debug.apk` 安装到手机。
@@ -53,6 +67,11 @@
 | 从底部上滑，稍作停顿再松手 | 浮窗收成侧边图标，主屏打开最近任务。 |
 
 **没有出现上滑提示？** 先点一下全屏应用，确认还有空余名额，再用计算器试一次。如果所有应用都没有提示，请检查两个作用域是否都已启用，并在应用更改后重启手机。
+
+## 参考项目
+
+- [AIXINJUELUOAI/NativeComplements](https://github.com/AIXINJUELUOAI/NativeComplements) · 上滑开启浮窗、保留应用原有布局。
+- [Linoleic/VirtualStage](https://github.com/Linoleic/VirtualStage) · 浮窗等比缩放、侧边图标停靠。
 
 ## 许可证
 
