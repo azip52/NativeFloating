@@ -2,7 +2,7 @@
 
 [![构建状态](https://img.shields.io/github/actions/workflow/status/azip52/NativeFloating/android.yml?branch=main&label=Build%20NativeFloating&logo=github)](https://github.com/azip52/NativeFloating/actions/workflows/android.yml)
 ![Powered by GPT-6.3-Astra](https://img.shields.io/badge/Powered%20by-GPT--6.3--Astra-202938)
-![Xposed Module](https://img.shields.io/badge/Xposed-Module-007ec6)
+![Xposed API 101](https://img.shields.io/badge/Xposed-API%20101-007ec6)
 ![Android 17 · API 37](https://img.shields.io/badge/Android-17%20%28API%2037%29-3c9b44?logo=android)
 ![Android SDK target 36](https://img.shields.io/badge/Android%20SDK-target%2036-82b600?logo=android)
 
